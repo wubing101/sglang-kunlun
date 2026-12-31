@@ -480,17 +480,38 @@ def compress_state_alloc_kv_score_buffer_kunlun(
     type=HookType.AROUND,
 )
 def disable_fused_mamba_slot_ops(original_fn, self) -> bool:
-    """Disable fused slot operations only on the Kunlun platform.
-
-    Returns:
-        ``False`` on Kunlun so the upstream Torch clear/copy fallback runs;
-        ``True`` elsewhere so native fused operations remain unchanged.
-    """
+    """Keep the CUDA-only fused slot kernels off on Kunlun."""
     from sglang.srt.platforms import current_platform
 
     if getattr(current_platform, "device_name", None) == "kunlun":
         return False
     return original_fn(self)
+
+
+@plugin_hook(
+    "sglang.srt.mem_cache.memory_pool.MambaPool.clear_slots",
+    type=HookType.AROUND,
+)
+def clear_mamba_slots_kunlun(original_fn, self, indices: torch.Tensor) -> None:
+    """Clear selected slots on the forward stream without BF16 index_fill_."""
+    from sglang.srt.platforms import current_platform
+
+    if getattr(current_platform, "device_name", None) != "kunlun":
+        return original_fn(self, indices)
+
+    for sibling in self._slot_siblings:
+        sibling.reset_slots(indices)
+    if indices.numel() == 0:
+        return
+
+    # XMLIR lacks index_fill_ for BF16 with int64 indices. Assign through
+    # the original tensor: zero_() on an advanced-indexed view clears a copy.
+    slots = indices.to(torch.int64)
+    for conv in self.mamba_cache.conv:
+        conv[:, slots] = 0
+    temporal = self.mamba_cache.temporal
+    if temporal.numel():
+        temporal[:, slots] = 0
 
 
 @plugin_hook(

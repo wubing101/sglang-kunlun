@@ -203,8 +203,9 @@ class KunlunKDAAttnBackend(KDAAttnBackend):
     # states as [kernel-1, dim] and the base __init__ already exposes the
     # transposed shape, so nothing to change here.
 
-    def __init__(self, model_runner):
+    def __init__(self, model_runner, *, raw_extend_beta=False):
         super().__init__(model_runner)
+        self.raw_extend_beta = raw_extend_beta
 
         kernel = KunlunKDAKernel()
         dispatcher = self.kernel_dispatcher
@@ -261,7 +262,7 @@ class KunlunKDAAttnBackend(KDAAttnBackend):
         qkv = kda_causal_conv1d_update_kunlun(
             mixed_qkv,
             conv_states.transpose(-1, -2),
-            layer.conv_weights,
+            layer.conv_weights.to(mixed_qkv.dtype),
             layer.bias,
             activation="silu",
             conv_state_indices=cache_indices,
@@ -272,7 +273,9 @@ class KunlunKDAAttnBackend(KDAAttnBackend):
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
 
-        core_attn_out = self.kernel_dispatcher.decode(
+        # SGLang's dispatcher rejects non-Triton kernels for bounded
+        # gates. The Kunlun operator accepts lower_bound directly.
+        core_attn_out = self.kernel_dispatcher.decode_kernel.decode(
             q=q,
             k=k,
             v=v,
@@ -333,7 +336,9 @@ class KunlunKDAAttnBackend(KDAAttnBackend):
 
         splits = [layer.q_dim, layer.k_dim, layer.v_dim]
         q, k, v = mixed_qkv.transpose(0, 1).split(splits, dim=0)
-        q_w, k_w, v_w = layer.conv_weights.split(splits, dim=0)
+        # GLM stores FP32 filter weights. The XPU kernel requires the same
+        # dtype as the input and convolution history.
+        q_w, k_w, v_w = layer.conv_weights.to(mixed_qkv.dtype).split(splits, dim=0)
         q_state, k_state, v_state = conv_states.split(splits, dim=-2)
         if layer.bias is not None:
             q_bias, k_bias, v_bias = layer.bias.split(splits, dim=0)
@@ -367,7 +372,7 @@ class KunlunKDAAttnBackend(KDAAttnBackend):
             k=k,
             v=v,
             g=a,
-            beta=b,
+            beta=b.float().sigmoid() if self.raw_extend_beta else b,
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,

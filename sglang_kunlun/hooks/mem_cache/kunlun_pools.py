@@ -478,6 +478,12 @@ class KunlunNSATokenToKVPool(DSATokenToKVPool):
                 return super()._write_mla_kv_buffer(
                     dst_buffer, loc, cache_k_nope, cache_k_rope
                 )
+            if self.qk_rope_head_dim == 0:
+                # NoPE has no rotary columns. Avoid a zero-width Triton
+                # operand and store the entire latent row directly.
+                rows = cache_k_nope.reshape(loc.numel(), 1, self.kv_cache_dim)
+                dst_buffer.index_copy_(0, loc.long(), rows.to(dst_buffer.dtype))
+                return
             return self._write_mla_kv_buffer_concat(
                 dst_buffer, loc, cache_k_nope, cache_k_rope
             )

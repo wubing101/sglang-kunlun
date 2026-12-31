@@ -1940,3 +1940,28 @@ def forward_cuda(
             )
     topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
     return maybe_capture_indexer_topk(layer_id, topk_result)
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsa.dsa_indexer_kpool.IndexerKPool.forward_cuda",
+    type=HookType.AROUND,
+)
+def kpool_forward_kunlun(
+    original_fn, self, x, q_lora, positions, forward_batch, layer_id,
+    return_indices=True, use_cuda_graph=True,
+):
+    """Keep the pooled index in BF16 on Kunlun when explicitly enabled."""
+    if os.getenv("SGLANG_KUNLUN_BF16_KPOOL") == "1":
+        from sglang_kunlun.kernels.kpool import index_slots
+
+        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        meta = getattr(metadata, "attn_metadata", None)
+        if getattr(meta, "eager_kpool", False):
+            pool = get_token_to_kv_pool()
+            capacity = pool.get_key_buffer(layer_id).size(0)
+            slots = index_slots(self, x, q_lora, forward_batch, meta, capacity)
+            return slots if return_indices else None
+    return original_fn(
+        self, x, q_lora, positions, forward_batch, layer_id,
+        return_indices=return_indices, use_cuda_graph=use_cuda_graph,
+    )

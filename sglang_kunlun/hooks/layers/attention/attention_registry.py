@@ -135,7 +135,7 @@ def install_kunlun_mla_forward_dispatch() -> None:
     type=HookType.AROUND,
 )
 def kunlun_attn_backend_wrapper(original_fn, runner, full_attn_backend):
-    """Select the Kunlun KDA backend for Kimi-K3 / Kimi-Linear hybrids.
+    """Select the Kunlun KDA backend for Kimi hybrids and GLM-5 Next.
 
     Upstream picks the linear-attention backend inline
     (``attention_registry.py:496-506``) with hardware branches for NPU and XPU;
@@ -147,13 +147,15 @@ def kunlun_attn_backend_wrapper(original_fn, runner, full_attn_backend):
     Everything else (GDN, Mamba2, MiniMax, Dots3, NSA, plain MLA) is left to
     upstream.
     """
-    from sglang.srt.configs.hybrid_arch import kimi_linear_config
+    from sglang.srt.configs.hybrid_arch import glm5_next_config, kimi_linear_config
 
     # Safe to do here (unlike at import time): the model packages are loaded by
     # the time a backend is being built. Idempotent.
     install_kunlun_mla_forward_dispatch()
 
-    if kimi_linear_config(runner.model_config) is None:
+    glm = glm5_next_config(runner.model_config)
+    cfg = glm or kimi_linear_config(runner.model_config)
+    if cfg is None:
         return original_fn(runner, full_attn_backend)
 
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -163,7 +165,6 @@ def kunlun_attn_backend_wrapper(original_fn, runner, full_attn_backend):
     from .kunlun_k3_mla_backend import KunlunK3MLAAttnBackend
     from .kunlun_kda_backend import KunlunKDAAttnBackend
 
-    cfg = kimi_linear_config(runner.model_config)
     if runner.is_draft_worker:
         # Mirrors upstream: the draft worker is assumed full-attention only.
         full_attn_layers = [0]
@@ -184,6 +185,15 @@ def kunlun_attn_backend_wrapper(original_fn, runner, full_attn_backend):
 
     check_environments()
     runner.linear_attn_backends = resolve_linear_attn_backends(prefill_default=None)
+
+    if glm is not None:
+        # GLM-5 Next interleaves KDA with DSA. Keep the DSA backend and
+        # its page table; only the recurrent layers need the Kunlun kernels.
+        return HybridLinearAttnBackend(
+            full_attn_backend,
+            KunlunKDAAttnBackend(runner, raw_extend_beta=True),
+            full_attn_layers,
+        )
 
     # The full-attention half arrives as the generic KunlunAttentionBackend,
     # whose MLA branches still target the FA3/FA4 kernels. K3's latent cache

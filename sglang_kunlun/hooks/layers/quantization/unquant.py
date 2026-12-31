@@ -107,7 +107,15 @@ def unquantized_fused_moe_apply_kunlun(
 
     d = y.shape[-1] // 2
     out1 = torch.empty(y.shape[:-1] + (d,), dtype=y.dtype, device=y.device)
-    kunlun_ops.swiglu(x=y, y=out1)
+    config = layer.moe_runner_config
+    if config.swiglu_limit is None:
+        kunlun_ops.swiglu(x=y, y=out1)
+    else:
+        from sglang_kunlun.kernels.kernel_ops import dsv4_silu_and_mul_clamp_kunlun
+
+        dsv4_silu_and_mul_clamp_kunlun(
+            y.view(-1, 2 * d), out1.view(-1, d), float(config.swiglu_limit)
+        )
     out1 = out1.reshape(-1, out1.shape[-1])
 
     out = cache[: M * top_k * layer.w2_weight.shape[1]].view(
@@ -130,12 +138,19 @@ def unquantized_fused_moe_apply_kunlun(
         [M, top_k], dtype=torch.float32, device=out.device
     )
     sorted_tokens_idx = sorted_tokens_idx.view(M, top_k)
+    # A deferred shared expert still needs the original input.
+    output = hidden_states if config.inplace else torch.empty_like(hidden_states)
     kunlun_ops.moe_post(
         x=out,
         moe_index=sorted_tokens_idx,
         normed_scale=topk_weights,
         dequant_scale=dequant_scale,
-        y=hidden_states,
+        y=output,
     )
 
-    return StandardCombineInput(hidden_states=hidden_states)
+    # Apply the scale to routed rows only, before the caller adds the
+    # shared expert. Some routers already folded it into topk_weights.
+    scale = config.routed_scaling_factor
+    if scale not in (None, 1.0) and not layer.should_fuse_routed_scaling_factor_in_topk:
+        output.mul_(scale)
+    return StandardCombineInput(hidden_states=output)

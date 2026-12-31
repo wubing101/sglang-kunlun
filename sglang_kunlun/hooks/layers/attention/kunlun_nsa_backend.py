@@ -300,6 +300,17 @@ def _paged_topk_transform(
     return slots.to(torch.int32)
 
 
+def _causal_slots(metadata, topk):
+    """Physical cache slots for each query when all its keys fit in topk."""
+    table = metadata.page_table_1
+    lengths = metadata.dsa_seqlens_expanded
+    if table.size(1) > topk:
+        raise ValueError("KPool context exceeds the full-attention budget")
+    columns = torch.arange(table.size(1), device=table.device, dtype=torch.int32)
+    slots = torch.where(columns[None, :] < lengths[:, None], table, -1)
+    return torch.nn.functional.pad(slots.int(), (0, topk - table.size(1)), value=-1)
+
+
 @dataclass(frozen=True)
 class KunlunDSAMetadata(DSAMetadata):
     """DSAMetadata + Kunlun specific ``cum_q_lod`` and host mirrors.
@@ -312,6 +323,8 @@ class KunlunDSAMetadata(DSAMetadata):
     # Cumulative q lengths in *token* space (upstream ``cu_seqlens_q`` is in
     # expanded/per-token space for verify/draft-extend).
     cum_q_lod: Optional[torch.Tensor] = None
+    full_kpool_slots: Optional[torch.Tensor] = None
+    eager_kpool: bool = False
 
     # (host mirror attribute, device field) pairs.
     _MIRRORED = (
@@ -640,12 +653,35 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         kwargs["cum_q_lod"] = cum_q_lod
         return KunlunDSAMetadata(**kwargs)
 
+    def _eager_kpool(self):
+        return self.dsa_index_kpool > 1 and os.getenv("SGLANG_KUNLUN_BF16_KPOOL") == "1"
+
+    def _init_kpool_metadata(self, metadata, forward_batch, **kwargs):
+        if not self._eager_kpool():
+            return super()._init_kpool_metadata(metadata, forward_batch, **kwargs)
+        mode = forward_batch.forward_mode
+        if not (
+            (mode.is_extend_without_speculative() or mode.is_decode())
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and self.hisparse_coordinator is None
+            and metadata.page_table_1.size(0) == 1
+            and self.dcp_size == 1
+        ):
+            raise NotImplementedError("BF16 KPool requires eager single-request TP")
+        return metadata
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         super().init_forward_metadata(forward_batch)
         self.forward_metadata = self._to_kunlun_metadata(
             self.forward_metadata, self._compute_cum_q_lod(forward_batch)
         )
+        if self._eager_kpool():
+            meta = self.forward_metadata
+            object.__setattr__(meta, "eager_kpool", True)
+            if meta.page_table_1.size(1) <= self.dsa_index_topk:
+                slots = _causal_slots(meta, self.dsa_index_topk)
+                object.__setattr__(meta, "full_kpool_slots", slots)
 
     def _build_forward_metadata_cuda_graph(
         self,
@@ -1054,7 +1090,9 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
 
         q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
-        q_rope = q_rope.view(-1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim)
+        q_rope = q_rope.view(
+            q_nope.size(0), layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+        )
 
         # Align topk_indices with q dimensions (q may be padded: TP + partial DP)
         if topk_indices is not None:
@@ -1088,7 +1126,10 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
                     page_size=1,
                 )
 
-        q_all = torch.cat([q_nope, q_rope], dim=-1)
+        q_all = (
+            torch.cat([q_nope, q_rope], dim=-1)
+            if q_rope.numel() else q_nope.contiguous()
+        )
 
     
         if getattr(self.token_to_kv_pool, "mixed_int8_kv", False):
@@ -1128,6 +1169,11 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             out_dtype = kv_cache.dtype
             q_all = q_all.to(out_dtype)
             kv = kv_cache.contiguous().view(-1, layer.head_dim)
+
+        if metadata.eager_kpool and metadata.full_kpool_slots is None:
+            from sglang_kunlun.kernels.kpool import sparse_attention
+
+            return sparse_attention(q_all, kv, page_table_1, layer.scaling, layer.v_head_dim)
 
         topk_length = metadata.dsa_cache_seqlens_int32
         if topk_length.shape[0] != q_all.shape[0]:
@@ -1201,7 +1247,9 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
         assert q_rope is not None, "Kunlun DSA decode requires the absorbed MLA path"
         q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
-        q_rope = q_rope.view(-1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim)
+        q_rope = q_rope.view(
+            q_nope.size(0), layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+        )
 
         if topk_indices is not None:
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
@@ -1215,63 +1263,18 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
                 page_size=1,
             )
 
-        # Concatenate in the attention dtype, do not let ``torch.cat`` pick it.
-        # ``q_nope`` is the absorbed-MLA bmm output and ``q_rope`` the rotary
-        # output, and on 0.5.23 those two arrive in *different* dtypes (bf16 and
-        # fp16 respectively, because upstream's ``w_kc`` is hardcoded bf16 --
-        # ``deepseek_weight_loader.py:747-749``). ``torch.cat`` then promotes the
-        # pair to fp32, concatenates at double width and the ``.to(out_dtype)``
-        # below casts the result back, which the 2026-11-12 decode trace shows as
-        # three extra casts per layer invocation around one widened concat::
-        #
-        #     cluster_cast_kl3<bfloat16, float>  5.2 us   q_nope
-        #     cluster_cast_kl3<float16, float>   2.4 us   q_rope
-        #     concat_t_different                 6.8 us   (4.7 us in fp16 on 0.5.8)
-        #     cluster_cast_kl3<float, float16>   5.2 us   q_all
-        #
-        # i.e. 243 casts per step for ~1.04 ms/step, where 0.5.8 ran the concat
-        # alone with both operands fp16 (``sgl-kernel/.../nsa_backend.py``, same
-        # ``torch.cat([q_nope, q_rope])`` with an fp16 bmm output).
-        #
-        # Casting the operands first costs one cast on the mismatched operand
-        # instead of three on both plus the result, and once the absorbed
-        # projections are restored to the served dtype
-        # (``hooks/models/deepseek_v4_precision.py:180-244``) both ``.to`` calls
-        # become no-ops -- ``Tensor.to`` returns ``self`` for a matching dtype --
-        # and this is exactly the 0.5.8 single-kernel concat. ``out_dtype`` below
-        # is the same constant and documents why fp16 is the right target.
-        q_all = torch.cat(
-            [q_nope.to(torch.float16), q_rope.to(torch.float16)], dim=-1
+        # Match the dense BF16 table without casting the entire cache each
+        # decode step. Packed INT8 rows keep the FP16 compute path.
+        out_dtype = (
+            torch.bfloat16
+            if metadata.eager_kpool and kv_cache.dtype == torch.bfloat16
+            else torch.float16
         )
-
-        # Decode runs the SAME operator as sparse prefill, exactly as the 0.5.8
-        # baseline does: `sgl-kernel/.../nsa_backend.py:2240-2244` calls
-        # `torch.ops.xspeedgate_ops.sparse_attn_fwd(q_all, kv_attn, page_table_1,
-        # layer.scaling, layer.v_head_dim, nsa_cache_seqlens_int32)` for both
-        # arms -- on the int8 arm 0.5.8 only reaches `_native_mixed_attn` because
-        # that image's op had an int8 instantiation; this one takes plain
-        # values, so the mixed row is dequantized first
-        # (`KunlunNSATokenToKVPool.dequant_mixed_kv_table`).
-        #
-        # The 0.5.23 plugin called `kunlun_ops.fwd_kvcache_mla` here instead,
-        # which is a different vendor entry point and fails on this stack with
-        # `decode_attention_dsa failed ret=3` once its dtype gate is satisfied.
-        # Same contract as prefill: q [tokens, heads, qk_head_dim], kv
-        # [tokens, qk_head_dim], indices [tokens, topk] int32, a per-row
-        # `topk_length`, and the result in q's dtype.
-        # bf16, not the pool dtype: the layer chain this feeds runs bf16 on
-        # this platform even under `--dtype float16` (the vendor attention and
-        # projection ops are bf16-only). Measured in both directions -- fp32 out
-        # makes the W8A8 `o_proj` raise `matmul unimplemented`, fp16 out makes
-        # the next `add_rmsnorm_inplace` raise `x and residual must have the
-        # same dtype` against the bf16 residual stream.
-        # fp16, the residual stream's dtype. Measured with a one-shot probe in
-        # the plugin's `fused_add_rmsnorm`: x=bf16 vs residual=fp16, weight=fp16,
-        # hence `x and residual must have the same dtype`. The earlier fp32
-        # attempt failed the W8A8 `o_proj` (`matmul unimplemented`), so the
-        # model dtype is the only value both consumers accept.
-        out_dtype = torch.float16
-        q_all = q_all.to(out_dtype)
+        q_all = q_nope.to(out_dtype)
+        if q_rope.numel():
+            q_all = torch.cat([q_all, q_rope.to(out_dtype)], dim=-1)
+        else:
+            q_all = q_all.contiguous()
         if getattr(self.token_to_kv_pool, "mixed_int8_kv", False):
             # Decode takes the same native op as sparse prefill, exactly as
             # 0.5.8 did: `nsa_backend.py:2235-2238` calls the one
@@ -1290,6 +1293,11 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             )
         else:
             kv_attn = kv_cache.to(out_dtype).contiguous().view(-1, layer.head_dim)
+
+        if metadata.eager_kpool and metadata.full_kpool_slots is None:
+            from sglang_kunlun.kernels.kpool import sparse_attention
+
+            return sparse_attention(q_all, kv_attn, page_table_1, layer.scaling, layer.v_head_dim)
 
         topk_length = metadata.cache_seqlens_int32
         if topk_length.shape[0] != q_all.shape[0]:
