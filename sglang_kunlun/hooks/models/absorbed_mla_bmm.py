@@ -253,6 +253,9 @@ def _absorb_bmm_redirect():
 def absorb_prepare_kunlun_bmm(original_fn, *args, **kwargs):
     """q-side absorbed bmm (``forward_mla.py:504``/``:586``/``:1005``)."""
     with _absorb_bmm_redirect():
+        result = _mla_prepare(original_fn,*args,**kwargs)
+        if result is not None:
+            return result
         return original_fn(*args, **kwargs)
 
 
@@ -261,3 +264,98 @@ def absorb_core_kunlun_bmm(original_fn, *args, **kwargs):
     """v-side absorbed bmm (``forward_mla.py:926``)."""
     with _absorb_bmm_redirect():
         return original_fn(*args, **kwargs)
+
+"""Single-token BF16 DSA local arithmetic only, inside the vendor BMM context.
+
+The real attention input adapter builds the latent. The original indexer
+updates all physical caches exactly once per call. Never capture an indexer,
+a forward batch, a collective, or a page-table operation.
+"""
+import threading as _mla_thread
+
+_mla_verified = set()
+
+
+def _mla_arithmetic(layer,raw):
+    q, cache = raw.clone().split([1536,512],dim=-1)
+    q = layer.q_a_layernorm(q)
+    k = layer.kv_a_layernorm(cache).unsqueeze(1)
+    flat = layer.q_b_proj_forward(q)
+    projected = torch.bmm(flat.transpose(0,1),layer.w_kc).transpose(0,1)
+    return projected,k,q
+
+
+def _mla_replay(graph,raw):
+    # GLM sets skip_rope=True. Supply the two zero-width PE views that the
+    # upstream split returns, keeping the current positions outside capture.
+    projected,k,q = graph(raw)
+    return projected[..., :0],k[..., :0],projected,k,q
+
+
+def _mla_owner(layer,raw,positions):
+    return (_mla_thread.get_ident(),torch.cuda.current_stream(),raw.device,positions.shape,positions.dtype,
+            raw.shape,raw.dtype,id(layer.q_a_layernorm.weight),id(layer.kv_a_layernorm.weight),
+            id(layer.q_b_proj.weight),id(layer.w_kc))
+
+
+def _mla_prepare(original_fn,self,positions,hidden_states,forward_batch,zero_allocator,
+                 llama_4_scaling=None,prev_topk_indices=None):
+    from sglang_kunlun.hooks.layers.mhc import _decode, _NightReplay, _night_same_bits
+    if not (_decode.get() and not torch.is_grad_enabled()
+            and type(self).__name__=="DeepseekV2AttentionMLA" and self.use_dsa and self.dcp_size==1
+            and isinstance(hidden_states,torch.Tensor) and hidden_states.shape==(1,4096)
+            and hidden_states.is_cuda and hidden_states.dtype==torch.bfloat16
+            and forward_batch.forward_mode.is_decode() and forward_batch.batch_size==1
+            and positions.numel()==1 and positions.device==hidden_states.device
+            and positions.dtype in (torch.int32,torch.int64)
+            and self.q_lora_rank==1536 and self.kv_lora_rank==512
+            and self.rotary_emb is None and self.qk_rope_head_dim==0
+            and self.qk_nope_head_dim==256 and self.num_local_heads==8
+            and self.w_kc.dtype==torch.bfloat16 and self.w_kc.shape==(8,256,512)
+            and not self.use_deep_gemm_bmm and not getattr(self,"_kimi_split_gguf_kv_b",False)
+            and not hasattr(self,"prepare_attention_output_gate") and llama_4_scaling is None
+            and isinstance(getattr(getattr(self,"q_b_proj",None),"weight",None),torch.Tensor)
+            and not getattr(self.q_b_proj,"gather_output",False)
+            and self.should_run_indexer(prev_topk_indices)
+            and not self._can_fuse_bmm_into_attention(forward_batch)
+            and not self._fuse_rope_for_trtllm_mla(forward_batch)):
+        return None
+    from sglang.srt.layers.layer_boundary import get_attn_tp_context
+    raw = get_attn_tp_context().fetch_qkv_latent()
+    if not (raw.dtype==torch.bfloat16 and raw.device==hidden_states.device
+            and raw.shape==(1,self.q_lora_rank+512+self.qk_rope_head_dim)):
+        return None
+    key = _mla_owner(self,raw,positions)
+    graph = getattr(self,"_night_mla",None)
+    if graph is not None and graph._mla_key!=key:
+        return None
+    if graph is None or graph._mla_count<2:
+        # Do not call the original indexer twice. Compare to the complete
+        # upstream result using the exact pre-RoPE, pre-norm latent.
+        saved = raw.clone()
+        ref = original_fn(self,positions,hidden_states,forward_batch,zero_allocator,
+                          llama_4_scaling,prev_topk_indices)
+        if len(ref)!=10 or ref[4] is not forward_batch or ref[9] is not None:
+            raise RuntimeError("Unexpected GLM MLA preparation contract")
+        if graph is None:
+            graph = self._night_mla = _NightReplay(lambda x:_mla_arithmetic(self,x))
+            graph._mla_key = key
+            graph._mla_count = 0
+        actual = _mla_replay(graph,saved)
+        qref = self.q_a_layernorm(saved[:,:self.q_lora_rank].clone())
+        for i,(seen,want) in enumerate(zip(actual,(*ref[:4],qref),strict=True)):
+            if not _night_same_bits(seen,want):
+                raise RuntimeError(f"MLA preparation mismatch layer={self.layer_id} output={i}")
+        graph._mla_count+=1
+        if graph._mla_count==2:
+            if self.layer_id in _mla_verified or len(_mla_verified)>=11:
+                raise RuntimeError("Unexpected MLA layer inventory")
+            _mla_verified.add(self.layer_id)
+            if len(_mla_verified)==11:
+                print(f"NIGHT_MLA {raw.device} layers=11 twice OK",flush=True)
+        return ref
+    self._q8kv8_qprep_overlap_pending = False
+    q_pe,k_pe,projected,k,q = _mla_replay(graph,raw)
+    indices = self.indexer(x=hidden_states,q_lora=q,positions=positions,
+                           forward_batch=forward_batch,layer_id=self.layer_id)
+    return (q_pe,k_pe,projected,k,forward_batch,zero_allocator,positions,indices,None,None)

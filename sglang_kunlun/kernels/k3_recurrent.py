@@ -78,7 +78,7 @@ def fused_recurrent_kda_decode(
     return output
 
 
-def fused_recurrent_kda_extend(
+def _stride_reference(
     *,
     A_log,
     dt_bias,
@@ -418,3 +418,164 @@ def recurrent_kda_extend(
     else:
         h = torch.stack(checkpoints, dim=0).unsqueeze(0)
     return output, h
+
+"""Weight-free experiment for KDA with independent value rows per key.
+
+A KDA state is [slot, head, value, key]. Every row uses the entire key
+but is independent of other value rows. Repeat Q, K, gate and scalar beta
+for each partition without changing the number/order of keys or timesteps.
+"""
+import torch
+
+
+def split_extend(fn, parts, *, q, k, v, g, beta, A_log, dt_bias,
+                 initial_state_source, initial_state_indices, cu_seqlens,
+                 sequence_lengths, lower_bound, scale=None):
+    shape = q.shape
+    n = shape[1]
+    state = initial_state_source
+    if not (parts in (2, 4) and shape == (1, n, 8, 128) and 0 < n <= 4096
+            and k.shape == v.shape == shape and g.numel() == n * 1024
+            and beta.numel() == n*8 and A_log.numel() == 8 and dt_bias.numel() == 1024
+            and state.ndim == 4 and state.shape[1:] == (8, 128, 128)
+            and state.is_contiguous() and state.dtype == torch.float32
+            and q.dtype == k.dtype == v.dtype == g.dtype == torch.bfloat16
+            and beta.dtype == dt_bias.dtype == A_log.dtype == torch.float32
+            and initial_state_indices.shape == (1,) and cu_seqlens.shape == (2,)
+            and isinstance(sequence_lengths, (list, tuple)) and tuple(sequence_lengths) == (n,)):
+        raise ValueError("Expected a packed single sequence, TP8 with FP32 value-major state")
+
+    def expand(x):
+        *prefix, h, width = x.shape
+        return x.unsqueeze(-2).expand(*prefix, h, parts, width).contiguous().view(
+            *prefix, h*parts, width)
+
+    out = fn(q=expand(q), k=expand(k), v=v.reshape(1, n, 8*parts, 128//parts),
+             g=expand(g.view(shape)), beta=expand(beta.view(1, n, 8, 1)).squeeze(-1),
+             A_log=expand(A_log.view(8, 1)).view(1, 1, 8*parts, 1),
+             dt_bias=expand(dt_bias.view(8, 128)).flatten(),
+             initial_state_source=state.view(state.size(0), 8*parts, 128//parts, 128),
+             initial_state_indices=initial_state_indices, cu_seqlens=cu_seqlens,
+             sequence_lengths=sequence_lengths, lower_bound=lower_bound, scale=scale)
+    if out.shape != (1, n, 8*parts, 128//parts) or out.dtype != v.dtype:
+        raise RuntimeError("Incompatible KDA partition output")
+    return out.view(shape)
+
+"""Single packed KDA sequence with common Q/K/V token stride, dense inner axes.
+
+XSpeedGate 1.6.0 permits independent K and V widths <= 128. Give V per-
+token padding, never per-head padding, and write only the final FP32 state.
+The ordinary prefill path consumes activated beta, rounded once to BF16.
+"""
+import torch
+
+
+def _aligned_extend(op, *, q, k, v, g, beta, A_log, dt_bias, initial_state_source,
+                    initial_state_indices, cu_seqlens, sequence_lengths, lower_bound, scale=None):
+    n, heads = q.shape[1:3]
+    width = v.shape[-1]
+    state = initial_state_source
+    if not (0 < n <= 4096 and heads in (8, 16, 32) and heads * width == 1024
+            and q.shape == k.shape == (1, n, heads, 128) and v.shape == (1, n, heads, width)
+            and g.numel() == n*heads*128 and beta.numel() == n*heads
+            and A_log.numel() == heads and dt_bias.numel() == heads*128
+            and state.ndim == 4 and state.shape[1:] == (heads, width, 128) and state.is_contiguous()
+            and q.dtype == k.dtype == v.dtype == g.dtype == torch.bfloat16
+            and state.dtype == beta.dtype == A_log.dtype == dt_bias.dtype == torch.float32
+            and initial_state_indices.shape == (1,) and cu_seqlens.shape == (2,)
+            and tuple(sequence_lengths) == (n,) and lower_bound == -5.0
+            and all(t.device == q.device for t in (k, v, g, beta, A_log, dt_bias, state,
+                                                    initial_state_indices, cu_seqlens))):
+        raise ValueError("Unexpected single-request GLM prefill layout")
+    q, k = q.contiguous(), k.contiguous()
+    if width != 128:
+        storage = v.new_zeros((n, heads * 128))
+        padded = storage[:, :1024].view(1, n, heads, width)
+        padded.copy_(v)
+        v = padded
+    else:
+        v = v.contiguous()
+    if not (q.stride(1) == k.stride(1) == v.stride(1) == heads*128
+            and v.stride()[2:] == (width, 1)):
+        raise ValueError("Invalid token or head stride")
+    gate = g.reshape_as(q).contiguous()
+    beta = beta.reshape(1, n, heads).to(q.dtype).contiguous()
+    # One physical slot for the whole sequence. The first column selects
+    # the row. Keep a full-width int32 map as required by packed varlen.
+    slots = initial_state_indices.reshape(1, 1).int().expand(1, n).contiguous()
+    out, returned = op(q, k, v, gate, beta, state, cu_seqlens.int().contiguous(),
+                       ssm_state_indices=slots, scale=scale, inplace_final_state=True,
+                       use_qk_l2norm_in_kernel=True, A_log=A_log.reshape(-1).contiguous(),
+                       dt_bias=dt_bias.reshape(heads, 128).contiguous(), lower_bound=lower_bound,
+                       use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=False,
+                       softplus_threshold=20.0, store_final_state=True)
+    if not (returned.data_ptr() == state.data_ptr() and out.dtype == v.dtype and out.shape == v.shape):
+        raise RuntimeError("Unexpected KDA final-state result")
+    return out.contiguous()
+
+"""Two-way value split for ordinary 32K prefill on one P800 TP8 request."""
+import functools as _stride_functions
+
+_stride_checked = set()
+
+
+def _stride_equal(x, y):
+    return (x.shape == y.shape and x.dtype == y.dtype and torch.equal(
+        x.detach().cpu().contiguous().view(torch.uint8),
+        y.detach().cpu().contiguous().view(torch.uint8)))
+
+
+def _stride_compare(original, candidate, args, slot):
+    # Never expose a tentative state to the scheduler. Only the accepted
+    # row is copied back, after both complete buffers have been compared.
+    state = args["initial_state_source"]
+    ref_state = state.clone()
+    test_state = state.clone()
+    expected = original(**dict(args, initial_state_source=ref_state))
+    actual = candidate(**dict(args, initial_state_source=test_state))
+    if not (_stride_equal(actual, expected) and _stride_equal(test_state, ref_state)
+            and _stride_equal(state[:slot], test_state[:slot])
+            and _stride_equal(state[slot+1:], test_state[slot+1:])):
+        raise RuntimeError("KDA value-split result or post-state differs")
+    state[slot].copy_(test_state[slot])
+    return actual
+
+
+def fused_recurrent_kda_extend(**args):
+    def regular():
+        return _stride_reference(**args)
+
+    q = args["q"]
+    n = q.size(1)
+    if n not in (4064, 4096) or q.shape != (1,n,8,128) or not q.is_cuda or torch.is_grad_enabled():
+        return regular()
+    state = args["initial_state_source"]
+    lengths = args.get("sequence_lengths")
+    if isinstance(lengths, torch.Tensor):
+        if lengths.device.type != "cpu":
+            return regular()
+        lengths = lengths.tolist()
+    if not (isinstance(lengths, (list, tuple)) and tuple(lengths) == (n,)
+            and args.get("lower_bound") == -5.0 and args.get("scale") is None
+            and state.shape[1:] == (8,128,128) and 1 < state.size(0) <= 16
+            and state.is_contiguous() and state.dtype == torch.float32
+            and args["initial_state_indices"].shape == (1,) and args["cu_seqlens"].shape == (2,)
+            and args["k"].shape == args["v"].shape == q.shape
+            and args["g"].numel() == n*1024 and args["beta"].numel() == n*8
+            and all(args[name].dtype == torch.bfloat16 for name in ("q", "k", "v", "g"))
+            and all(args[name].dtype == torch.float32 for name in ("beta", "dt_bias", "A_log"))):
+        return regular()
+    import xspeedgate_ops
+    op = torch.ops.xspeedgate_ops.fused_recurrent_kda_fwd.default
+    candidate = _stride_functions.partial(split_extend, _stride_functions.partial(_aligned_extend, op), 2)
+    args["sequence_lengths"] = [n]
+    flag = (q.device, n)
+    slot = int(args["initial_state_indices"].item())
+    if not (0 < slot < len(state) and args["cu_seqlens"].tolist() == [0,n]):
+        return regular()
+    if flag in _stride_checked:
+        return candidate(**args)
+    out = _stride_compare(_stride_reference, candidate, args, slot)
+    _stride_checked.add(flag)
+    print(f"NIGHT_STRIDE {q.device} n={n} parts=2 output+state OK", flush=True)
+    return out

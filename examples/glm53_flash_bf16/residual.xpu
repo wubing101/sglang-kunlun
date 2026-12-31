@@ -1,0 +1,54 @@
+// Private GLM mHC post, 4096-wide BF16 x and residual. Keep FP32 product,
+// reduction and final addition separate. Compile with -ffp-contract=off.
+#include <xpu/runtime.h>
+#include <xpu/kernel/xtdk.h>
+
+template<bool pairwise>
+__global__ void night_residual_impl(const unsigned short *x, const unsigned short *res,
+                                    const float *comb, const float *post,
+                                    unsigned short *out) {
+#if defined(__XPU_ARCH__)
+    constexpr int width = 4096;
+    constexpr int tile = 32;
+    constexpr int lanes = width / tile;
+    const int lane = core_id() + cluster_id()*core_num();
+    const int row = lane/lanes;
+    const int start = (lane%lanes)*tile;
+    __simd__ unsigned short value[tile], residual[4*tile], target[4*tile];
+    __simd__ float mix[16], gate[4];
+    GM2LM(comb + row*16, mix, 16*sizeof(float));
+    GM2LM(post + row*4, gate, 4*sizeof(float));
+    GM2LM(x + row*width + start, value, tile*sizeof(unsigned short));
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        GM2LM(res + (row*4+i)*width + start, residual+i*tile, tile*sizeof(unsigned short));
+    for (int j = 0; j < tile; ++j) {
+        float f = __builtin_xpu_bf162float_rn(value[j]);
+        float r0 = __builtin_xpu_bf162float_rn(residual[j]);
+        float r1 = __builtin_xpu_bf162float_rn(residual[tile+j]);
+        float r2 = __builtin_xpu_bf162float_rn(residual[2*tile+j]);
+        float r3 = __builtin_xpu_bf162float_rn(residual[3*tile+j]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float a = mix[i]*r0 + mix[4+i]*r1;
+            float b = mix[8+i]*r2;
+            float c = mix[12+i]*r3;
+            float z = pairwise ? a+(b+c) : (a+b)+c;
+            target[i*tile+j] = __builtin_xpu_float2bf16_rn(gate[i]*f + z);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        LM2GM(target+i*tile, out + (row*4+i)*width + start, tile*sizeof(unsigned short));
+#endif
+}
+
+// Exactly two clusters of 64 cores for each 4096-element row.
+extern "C" void night_residual(const unsigned short *x, const unsigned short *res,
+                               const float *comb, const float *post, unsigned short *out,
+                               int pairwise, XPUStream stream) {
+    if (pairwise == 1)
+        night_residual_impl<true><<<2,64,stream>>>(x, res, comb, post, out);
+    if (pairwise == 0)
+        night_residual_impl<false><<<2,64,stream>>>(x, res, comb, post, out);
+}

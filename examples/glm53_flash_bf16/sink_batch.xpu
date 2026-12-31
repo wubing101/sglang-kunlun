@@ -1,0 +1,51 @@
+// GLM-5.3-Flash, independent FP32 4x4 post-softmax Sinkhorn steps.
+// One matrix per lane. The caller computes softmax and adds the first eps.
+// Keep the reduction order and actual divisions observed with probe_order.py.
+#include <xpu/runtime.h>
+#include <xpu/kernel/xtdk.h>
+
+static inline __device__ void one_matrix(_global_ptr_ const float *input,
+                                         _global_ptr_ float *output, int steps) {
+    __simd__ float z[16];
+    GM2LM(input, z, 16 * sizeof(float));
+    for (int i = 0; i < steps; ++i) {
+        if ((i & 1) == 0) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float d = (((z[j] + z[j+4]) + z[j+8]) + z[j+12]) + 1.e-6f;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) z[j+r*4] = z[j+r*4] / d;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; j += 4) {
+                float d = (((z[j] + z[j+1]) + z[j+2]) + z[j+3]) + 1.e-6f;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) z[j+c] = z[j+c] / d;
+            }
+        }
+    }
+    LM2GM(z, output, 16 * sizeof(float));
+}
+
+__global__ void night_normalize(const float *input, float *output, int steps) {
+    one_matrix(input, output, steps);
+}
+
+__global__ void night_many(const float *input, float *output, int rows) {
+    const int lane = core_id() * cluster_num() + cluster_id();
+    const int stride = core_num() * cluster_num();
+    for (int i = lane; i < rows; i += stride) {
+        one_matrix(input + 16 * i, output + 16 * i, 39);
+    }
+}
+
+extern "C" void night_batch(const float *input, float *output, int rows, XPUStream stream) {
+    if (rows < 1 || rows > 4096) return;
+    const int clusters = rows >= 512 ? 8 : (rows + 63) / 64;
+    night_many<<<clusters, 64, stream>>>(input, output, rows);
+}
+
+extern "C" void night_sink(const float *input, float *output, int steps, XPUStream stream) {
+    night_normalize<<<1, 1, stream>>>(input, output, steps);
+}
