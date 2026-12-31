@@ -1,12 +1,12 @@
-# GLM-5.3-Flash-BF16 · V1 · g21 with batch support
+# GLM-5.3-Flash-BF16 · V2 · d15 with DFlash2
 
-Ordinary decoding with the g21 optimizations and per-request KPool indexing. The linked single-row graph path is guarded by batch size. This revision is distinct from the preceding single-request g21 commit. Speculative decoding is off.
+Experimental single-request DFlash2 verification at width eight. This snapshot restores the actual d15 plugin set. It shares ordinary decode work with V1 but does not retain all later g21 or multi-request changes. The verified prefix limit is 2,040 tokens including already generated history. The target context setting alone does not extend this limit.
 
 ## Source identity
 
 The plugin base is `e23c3776c1cba869d0fec7566851ac5c987654da`. The serving engine is SGLang
 v0.5.23 (`297e54f`). The source hashes in [plugin.sha256](plugin.sha256)
-cover the 12 plugin files used by this configuration. Run these commands
+cover the 9 plugin files used by this configuration. Run these commands
 from the repository root before packaging, and verify the same manifest
 against the files mounted in the serving container.
 
@@ -30,11 +30,11 @@ Per-layer replay inside the plugin is separate from those engine backends.
 
 | Engine option | Value |
 | --- | ---: |
-| --chunked-prefill-size | 2048 |
-| --max-prefill-tokens | 2048 |
-| --max-total-tokens | 20480 |
-| --max-running-requests | 16 |
-| --max-mamba-cache-size | 32 |
+| --chunked-prefill-size | 4096 |
+| --max-prefill-tokens | 4096 |
+| --max-total-tokens | 40960 |
+| --max-running-requests | 1 |
+| --max-mamba-cache-size | 8 |
 | --mem-fraction-static | 0.88 |
 
 Use these overrides with the corresponding Kunlun runtime environment.
@@ -65,9 +65,23 @@ the reference builds, which can differ across compiler or runtime versions.
 | Source | Container path | Historical binary SHA-256 |
 | --- | --- | --- |
 | sink_batch.xpu | /models/night_sink.so | eace73817e4a5ab3b6d336170ac1172b0f749fea1605976748703fe3483dc50e |
-| residual.xpu | /models/night_residual.so | 6ae9761dd303dad0fbbb4fd8dfef5873e73f263987d3ce51b04517828a3cddd5 |
+| sink_eight.xpu | /models/night_eight.so | f7f0f34a4edf4ea9b596461005e084e79c60abd9a493d91ec4769546e8386ca1 |
 
 Fused mHC may change token choices relative to V0. Check deterministic
 outputs and request isolation independently of throughput.
 
-Leave the speculative decoding options unset. No draft model is needed.
+## DFlash2
+
+Supply a compatible draft model at /models/draft. The target and draft
+weights are external. Add these options only for this experiment.
+
+~~~text
+--speculative-algorithm DFLASH
+--speculative-draft-model-path /models/draft
+--speculative-draft-attention-backend kunlun
+--speculative-num-draft-tokens 8
+~~~
+
+The packed target path uses the batch entry point in night_sink.so.
+The separate eight-row source is included to reproduce the original
+artifact set. Constrain verification to the tested short-context range.

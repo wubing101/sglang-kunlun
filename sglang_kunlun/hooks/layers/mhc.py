@@ -54,19 +54,39 @@ _decode = ContextVar("glm_mhc_decode", default=False)
 
 def _glm_model_forward(original_fn, self, input_ids, positions, forward_batch, *args, **kwargs):
     # A one-token chunk at the end of prefill is still an extend.
-    # Linked mHC/MoE/KDA graph slots are valid for one decoding row only.
-    token = _decode.set(_GLM_MHC and forward_batch.forward_mode.is_decode()
-                        and forward_batch.batch_size == 1)
+    target_token = _night_target_eight.set(
+        _GLM_MHC and forward_batch.forward_mode.is_target_verify()
+        and forward_batch.batch_size == 1
+        and type(forward_batch.spec_info).__name__ == "DFlashVerifyInput"
+        and forward_batch.spec_info.draft_token_num == 8
+        and forward_batch.input_ids is not None and forward_batch.input_ids.numel() == 8
+        and (input_ids is None or input_ids.numel() == 8)
+    )
+    token = _decode.set(_GLM_MHC and forward_batch.forward_mode.is_decode())
     try:
-        global _night_segments
-        if (_night_segments is None and not _decode.get()
-                and os.path.isfile("/models/nightctl/profile")):
-            _night_segments = _NightPrefillSegments(self)
-        if _night_segments is not None:
-            return _slot_forward(_night_segments.run, original_fn, self, input_ids, positions, forward_batch, *args, **kwargs)
-        return _slot_forward(original_fn, self, input_ids, positions, forward_batch, *args, **kwargs)
+        target = _night_target_eight.get()
+        if target and not _night_eight_checked:
+            ids = forward_batch.input_ids
+            source = "batch" if input_ids is None else "direct"
+            print(f"NIGHT_EIGHT {ids.device} source={source} rows=8", flush=True)
+        tp_token = _tp_start() if target else None
+        bound_token = _bound_pass.set([]) if target else None
+        try:
+            result = original_fn(self, input_ids, positions, forward_batch, *args, **kwargs)
+            if target:
+                _tp_finish()
+                if len(_bound_pass.get()) != 135:
+                    raise RuntimeError("Incomplete target boundaries")
+        finally:
+            if tp_token is not None:
+                _tp_progress.reset(tp_token)
+                _bound_pass.reset(bound_token)
+        if target and len(_night_eight_checked) != 90:
+            raise RuntimeError(f"Incomplete target mHC coverage {len(_night_eight_checked)}/90")
+        return result
     finally:
         _decode.reset(token)
+        _night_target_eight.reset(target_token)
 
 
 def _glm_hc_pre(original_fn, self, hc_fn, hc_scale, hc_base, hidden_states,
@@ -185,8 +205,7 @@ class _NightReplay:
         self.owner = None
 
     def _capture(self, args):
-        shared = getattr(self, "_feed_static", None)
-        self.buf = (shared,) if shared is not None else tuple(a.contiguous().clone() for a in args)
+        self.buf = tuple(a.contiguous().clone() for a in args)
         self.stream = torch.cuda.Stream()
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
@@ -211,8 +230,7 @@ class _NightReplay:
             print(f"NIGHT_CHECK {self.impl.__name__} {args[0].device} equal", flush=True)
         elif self.owner == owner:
             for target, source in zip(self.buf, args):
-                if target is not source:
-                    target.copy_(source)
+                target.copy_(source)
             self.graph.replay()
         else:
             return self.impl(*args)
@@ -226,6 +244,8 @@ _night_post = _NightReplay(_night_post_impl)
 def _night_pre_hook(original_fn, self, hc_fn, hc_scale, hc_base, hidden_states,
                     out_norm_weight, out_norm_eps):
     cfg = self.config
+    if _night_eight_supported(hidden_states, hc_fn, hc_scale, hc_base, cfg):
+        return _night_eight_pre(hidden_states, hc_fn, hc_scale, hc_base)
     if _night_prefill_supported(hidden_states, hc_fn, hc_scale, hc_base, cfg):
         return _night_prefill(hidden_states, hc_fn, hc_scale, hc_base)
     if not (
@@ -348,9 +368,11 @@ def _night_moe_hook(original_fn, self, hidden_states, gemm_output_zero_allocator
                     input_ids=None, input_ids_global=None, skip_shared_experts=False,
                     use_vision_topk=False, return_moe_output=False, leave_output_sum=False):
     if not (
-        _decode.get() and not torch.is_grad_enabled()
+        not torch.is_grad_enabled()
         and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
-        and hidden_states.shape == (1, 4096)
+        and ((_decode.get() and hidden_states.shape == (1, 4096))
+             or (_night_target_eight.get() and not _decode.get()
+                 and hidden_states.shape == (8,4096) and hidden_states.is_contiguous()))
         and not self.reduce_results and not self._enable_a2a_moe
         and not self._fuse_shared_experts_inside_sbo
         and not getattr(self, "is_hash", False)
@@ -363,6 +385,8 @@ def _night_moe_hook(original_fn, self, hidden_states, gemm_output_zero_allocator
             use_vision_topk=use_vision_topk, return_moe_output=return_moe_output,
             leave_output_sum=leave_output_sum,
         )
+    if _night_target_eight.get() and not _decode.get():
+        return _draft_experts(original_fn,self,hidden_states)
     replay = getattr(self, "_night_local_expert", None)
     if replay is None:
         from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
@@ -374,7 +398,6 @@ def _night_moe_hook(original_fn, self, hidden_states, gemm_output_zero_allocator
                 return (original_fn(self, x.clone()),)
 
         replay = _NightReplay(_night_expert_impl)
-        replay._feed_static = _feed_bind(self, hidden_states)
         actual = replay(hidden_states)[0]
         # A changed input catches a graph that hard-coded the first routing.
         # Replaying the original also checks that its result survived reuse.
@@ -389,7 +412,6 @@ def _night_moe_hook(original_fn, self, hidden_states, gemm_output_zero_allocator
         if self.layer_id == 44:
             print(f"NIGHT_MOE {hidden_states.device} layer44 changed input OK", flush=True)
         return actual
-    _feed_confirm(self, hidden_states, replay.buf[0])
     return replay(hidden_states)[0]
 
 
@@ -424,9 +446,9 @@ class _NightKDA:
     def __init__(self, fn, layer, batch, backend, hidden, state):
         meta = backend.forward_metadata
         self.owner = _night_kda_owner(backend, hidden)
-        shared = _feed_bind(layer, hidden)
-        self.x = hidden.contiguous().clone() if shared is None else shared
-        self.slot, self.starts = _slot_storage(backend, self.owner, meta)
+        self.x = hidden.contiguous().clone()
+        self.slot = meta.mamba_cache_indices.contiguous().clone()
+        self.starts = meta.query_start_loc.contiguous().clone()
         self.graph = torch.cuda.CUDAGraph()
         self.stream = torch.cuda.Stream()
         original = tuple(t.clone() for t in state)
@@ -483,12 +505,10 @@ class _NightKDA:
             rewind()
         print(f"NIGHT_KDA layer={layer.layer_idx} {hidden.device} state OK", flush=True)
 
-    def replay(self, x, slot, starts, refresh=True):
-        if x is not self.x:
-            self.x.copy_(x)
-        if refresh:
-            self.slot.copy_(slot)
-            self.starts.copy_(starts)
+    def replay(self, x, slot, starts):
+        self.x.copy_(x)
+        self.slot.copy_(slot)
+        self.starts.copy_(starts)
         self.graph.replay()
         return self.out.clone()
 
@@ -517,7 +537,6 @@ def _night_kda_hook(original_fn, self, hidden_states, forward_batch, **kwargs):
             or starts.device != hidden_states.device or meta.mamba_track_indices is not None):
         return regular()
     replay = getattr(self, "_night_recurrent_graph", None)
-    fresh = replay is None
     if replay is None:
         cache = backend.req_to_token_pool.mamba2_layer_cache(self.layer_idx)
         state = (cache.conv[0], cache.temporal)
@@ -527,12 +546,10 @@ def _night_kda_hook(original_fn, self, hidden_states, forward_batch, **kwargs):
             return regular()
         replay = _NightKDA(original_fn, self, forward_batch, backend, hidden_states, state)
         self._night_recurrent_graph = replay
-    else:
-        _feed_confirm(self, hidden_states, replay.x)
     if (slot.dtype != replay.slot.dtype or starts.dtype != replay.starts.dtype
             or replay.owner != _night_kda_owner(backend, hidden_states)):
         return regular()
-    return _slot_scope.get().consume(self.layer_idx, replay, hidden_states, slot, starts, fresh)
+    return replay.replay(hidden_states, slot, starts)
 
 
 if _GLM_MHC:
@@ -618,16 +635,13 @@ def _boundary_weights(layer, mlp):
 class _NightBoundary(_NightReplay):
     def __init__(self, layer, norm, mlp, args):
         self.weights = _boundary_weights(layer, mlp)
-        self._factors = _expanded_scales(self.weights[1])
         self.norm = norm
         self.norm_weight = norm.weight if norm is not None else None
         self.owner = (threading.get_ident(), args[0].device, torch.cuda.current_stream())
 
-        self._post_layer_id = layer.layer_id
         def block(*values):
-            residual = _post_graph(self._post_layer_id, "mlp", *values) if mlp else values[0]
-            post, comb, x = _affine_pre(residual, self.weights[0], self._factors,
-                                          self.weights[2], joined=True)
+            residual = _night_post_impl(*values)[0] if mlp else values[0]
+            post, comb, x = _night_pre_impl(residual, *self.weights)
             normalized = norm(x) if norm is not None else x
             return post, comb, x, normalized, residual
 
@@ -650,7 +664,6 @@ class _NightBoundary(_NightReplay):
         _boundary_seen.add(key)
         if _boundary_seen == {(i, side) for i in range(45) for side in (False, True)}:
             print(f"NIGHT_BOUND {args[0].device} verified=90 changed OK", flush=True)
-            print(f"NIGHT_AFFINE {args[0].device} verified=90 joined OK", flush=True)
 
     def matches(self, layer, norm, mlp, x):
         return (self.owner == (threading.get_ident(), x.device, torch.cuda.current_stream())
@@ -714,10 +727,12 @@ def _boundary_dispatch(state, norm, x, residual=None):
         setattr(state, attr, replay)
     state.h_res = replay.comb
     state.h_post = replay.post
-    return _feed_publish(layer, mlp, replay), replay.residual
+    return replay.out[3].clone(), replay.residual
 
 
 def _boundary_attn(original_fn, self, hidden_states, out_norm=None):
+    if _night_target_eight.get():
+        return _bound_target(self,hidden_states,out_norm,None,0)
     result = _boundary_dispatch(self, out_norm, hidden_states)
     if result is None:
         return original_fn(self, hidden_states, out_norm)
@@ -725,6 +740,8 @@ def _boundary_attn(original_fn, self, hidden_states, out_norm=None):
 
 
 def _boundary_mlp(original_fn, self, hidden_states, residual, out_norm=None):
+    if _night_target_eight.get():
+        return _bound_target(self,hidden_states,out_norm,residual,1)
     result = _boundary_dispatch(self, out_norm, hidden_states, residual)
     if result is None:
         return original_fn(self, hidden_states, residual, out_norm)
@@ -755,9 +772,6 @@ def _link_verify(layer_id, stage, actual, expected):
         if _link_verified != {(i, s) for i in range(45) for s in ("mlp", "end")}:
             raise RuntimeError("Unexpected layer count")
         print(f"NIGHT_LINK {actual[0].device} verified=90 reuse OK", flush=True)
-        if _residual_sites != _link_verified:
-            raise RuntimeError("Incomplete post graph coverage")
-        print(f"NIGHT_POST {actual[0].device} verified=90 twice OK", flush=True)
 
 
 class _LinkedBoundary(_NightBoundary):
@@ -793,33 +807,25 @@ class _LinkedBoundary(_NightBoundary):
             self.rechecked = True
 
 
-_end_verified = set()
-
-
-def _end_direct(layer, prev, x):
-    # The residual kernel overwrites every element of a fresh output. Its four
-    # inputs are read on the caller's stream, including the live TP sum.
-    i = layer.layer_id
-    if i != prev._post_layer_id:
-        raise RuntimeError("Unexpected residual layer")
-    if not getattr(prev, "_end_ready", False):
+class _LinkedEnd(_NightReplay):
+    def __init__(self, prev, x):
+        self.prev = prev
+        self.checked = False
+        self.impl = lambda value: _night_post_impl(value, prev.residual, prev.comb, prev.post)
+        self._capture((x,))
         for value in (-x, x):
-            result = _post_graph(i, "end", value, prev.residual, prev.comb, prev.post)
-            expected = _night_post_impl(value, prev.residual, prev.comb, prev.post)[0]
-            if not _night_same_bits(result, expected):
-                raise RuntimeError("Direct mHC writeback mismatch")
-        prev._end_ready = True
-        return result
-    result = _post_graph(i, "end", x, prev.residual, prev.comb, prev.post)
-    if i not in _end_verified:
-        _link_verify(i, "end", (result,), _night_post_impl(x, prev.residual, prev.comb, prev.post))
-        _end_verified.add(i)
-        if _end_verified == set(range(45)):
-            print(f"NIGHT_END {x.device} direct=45 twice OK", flush=True)
-    return result
+            self.run(value)
+            if not _night_same_bits(self.out[0], self.impl(value)[0]):
+                raise RuntimeError("mHC final writeback mismatch")
+
+    def run(self, x):
+        self.buf[0].copy_(x)
+        self.graph.replay()
 
 
 def _linked_apply(original_fn, self, hidden_states, residual):
+    if _night_target_eight.get():
+        return _bound_target(self,hidden_states,None,residual,2)
     x = hidden_states
     prev = getattr(self, "_night_mlp_readout", None)
     layer = getattr(self.hc_ffn_pre, "__self__", None)
@@ -829,336 +835,738 @@ def _linked_apply(original_fn, self, hidden_states, residual):
             and type(layer).__name__ == "Glm5NextDecoderLayer" and not layer.is_nextn
             and prev.matches(layer, prev.norm, True, x)):
         return original_fn(self, hidden_states, residual)
-    return _end_direct(layer, prev, x)
+    link = getattr(self, "_night_end", None)
+    if link is None:
+        link = self._night_end = _LinkedEnd(prev, x)
+    else:
+        if link.prev is not prev:
+            return original_fn(self, hidden_states, residual)
+        link.run(x)
+        if not link.checked:
+            _link_verify(layer.layer_id, "end", link.out,
+                         _night_post_impl(x, residual, self.h_res, self.h_post))
+            link.checked = True
+    # A later layer may use this as an output buffer, keep it independent.
+    return link.out[0].clone()
 
 
 if _GLM_MHC:
     plugin_hook(_path + ".apply_post", type=HookType.AROUND)(_linked_apply)
 
-"""Activate host clocks only for the two additional diagnostic requests.
-
-The private TP worker is single-request, with overlap disabled. No layer is
-synchronized in isolation. A single wait at the end detects queued device
-work that has not been charged to any host call. The all-reduce measurement
-is time in the API including waits, never a network transfer estimate.
-"""
-import json as _seg_json
-import os
-import threading
-import time as _seg_time
-
-
-class _NightSegments:
-    def __init__(self, model):
-        from sglang.srt.distributed.parallel_state import GroupCoordinator
-        from sglang.srt.layers.layer_boundary.residual.mhc import MHCState
-        from sglang_kunlun.kernels import kpool
-
-        self.owner = threading.get_ident()
-        self.running = False
-        self.chunk = 0
-        self.position = 0
-        self.logged = 0
-        self.rank = torch.cuda.current_device()
-        print(f"NIGHT_CLOCK rank={self.rank} active", flush=True)
-        if len(model.layers) != 45:
-            raise RuntimeError("Expected one full 45-layer model")
-        for layer in model.layers:
-            self.wrap(layer.self_attn, "forward", "kda" if layer.is_linear_attn else "mla")
-            self.wrap(layer.mlp, "forward", "dense" if layer.layer_id < 3 else "moe")
-        self.wrap(MHCState, "read_attn_input", "attn_read")
-        self.wrap(MHCState, "update_and_read_ffn_input", "mlp_read")
-        self.wrap(MHCState, "apply_post", "mlp_post")
-        self.wrap(GroupCoordinator, "all_reduce", "reduce")
-        for fn in ("index_slots", "select_slots", "sparse_attention"):
-            self.wrap(kpool, fn, fn)
-
-    def wrap(self, obj, name, group):
-        fn = getattr(obj, name)
-        def measured(*args, **kwargs):
-            if not self.running or threading.get_ident() != self.owner:
-                return fn(*args, **kwargs)
-            start = _seg_time.perf_counter_ns()
-            parent = self.children
-            self.children = 0
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                elapsed = _seg_time.perf_counter_ns() - start
-                self.times[group] = self.times.get(group, 0) + elapsed - self.children
-                self.calls[group] = self.calls.get(group, 0) + 1
-                self.children = parent + elapsed
-        setattr(obj, name, measured)
-
-    def run(self, fn, model, ids, positions, batch, *args, **kwargs):
-        tokens = ids if ids is not None else kwargs.get("input_embeds")
-        if tokens is None:
-            tokens = batch.input_ids
-        n = tokens.shape[0]
-        if _decode.get():
-            self.position += 1
-            if self.position not in (4, 6, 8, 10, 12, 14):
-                return fn(model, ids, positions, batch, *args, **kwargs)
+"""Attach only in the single-request DFlash diagnostic plugin."""
+def _commit_dflash_block(original_fn, self, last_correct_step_indices, mamba_track_indices,
+                         mamba_steps_to_track, model, req_pool_indices=None):
+    backend = self.linear_attn_backend
+    if type(backend).__name__ != "KunlunKDAAttnBackend":
+        return original_fn(self, last_correct_step_indices, mamba_track_indices,
+                           mamba_steps_to_track, model, req_pool_indices)
+    block = getattr(backend, "_night_block", None)
+    if block is None:
+        raise RuntimeError("No staged GLM KDA transaction for this DFlash commit")
+    backend._night_block = None
+    block.commit(last_correct_step_indices, req_pool_indices, mamba_track_indices, mamba_steps_to_track)
+    count = getattr(backend, "_night_commits", 0) + 1
+    backend._night_commits = count
+    if count == 1:
+        print(f"NIGHT_COMMIT {last_correct_step_indices.device} verified=34 OK", flush=True)
+    if count <= 256 and last_correct_step_indices.device.index == 0:
+        taken = int(last_correct_step_indices.item()) + 1
+        if _draft_clock is not None and _draft_clock.active:
+            if _draft_clock.accepted is not None:
+                raise RuntimeError("Duplicate diagnostic commit")
+            _draft_clock.accepted = taken
         else:
-            self.chunk += 1
-            self.position = 0
-        if self.logged >= 21:
-            return fn(model, ids, positions, batch, *args, **kwargs)
-        torch.cuda.synchronize()
-        self.times, self.calls = {}, {}
-        self.children = 0
-        self.running = True
-        start = _seg_time.perf_counter_ns()
-        try:
-            result = fn(model, ids, positions, batch, *args, **kwargs)
-        finally:
-            self.running = False
-        end = _seg_time.perf_counter_ns()
-        torch.cuda.synchronize()
-        wait = _seg_time.perf_counter_ns() - end
-        self.times["other"] = end - start - self.children
-        self.times["drain"] = wait
-        record = dict(rank=self.rank, chunk=self.chunk, pos=self.position, tokens=n,
-                      counts=self.calls, us={k: round(v / 1000, 1) for k, v in self.times.items()})
-        line = "NIGHT_SEG " + _seg_json.dumps(record, separators=(",", ":")) + "\n"
-        if len(line) > 900:
-            raise RuntimeError("Segment limit")
-        os.write(1, line.encode("ascii"))
-        self.logged += 1
-        return result
+            print(f"NIGHT_ACCEPT block={count} committed={taken}", flush=True)
 
 
-_night_segments = None
+if _GLM_MHC:
+    plugin_hook(
+        "sglang.srt.layers.attention.hybrid_linear_attn_backend.HybridLinearAttnBackend."
+        "update_mamba_state_after_mtp_verify", type=HookType.AROUND
+    )(_commit_dflash_block)
 
-"""Optional extra waits during the two diagnostics, never during the suite."""
+if _GLM_MHC:
+    from sglang.srt.server_args import (
+        DRAFT_ATTENTION_BACKEND_CHOICES as _draft_choices,
+        add_draft_attention_backend_choices as _add_draft_choices,
+    )
+    if "kunlun" not in _draft_choices:
+        _add_draft_choices(["kunlun"])
 
-
-class _NightPrefillSegments(_NightSegments):
-    def __init__(self, model):
-        super().__init__(model)
-        from sglang_kunlun.kernels import causal_conv1d, k3_recurrent
-        self.wrap(causal_conv1d, "kda_causal_conv1d_prefill_kunlun", "conv")
-        self.wrap(k3_recurrent, "fused_recurrent_kda_extend", "recur")
-
-    def _wait(self, key):
-        start = _seg_time.perf_counter_ns()
-        torch.cuda.synchronize()
-        elapsed = _seg_time.perf_counter_ns() - start
-        self.times[key] = self.times.get(key, 0) + elapsed
-        self.children += elapsed
-
-    def wrap(self, obj, name, group):
-        super().wrap(obj, name, group)
-        if group not in ('conv', 'recur', 'select_slots', 'sparse_attention', 'attn_read', 'mlp_read', 'mlp_post', 'reduce', 'moe', 'dense', 'kda', 'mla', 'index_slots'):
-            return
-        inner = getattr(obj, name)
-
-        def fenced(*args, **kwargs):
-            if self.position or not self.running or threading.get_ident() != self.owner:
-                return inner(*args, **kwargs)
-            # Account for work submitted before this operation separately.
-            # Include the post-call wait in this group's elapsed time.
-            self._wait("before_" + group)
-            result = inner(*args, **kwargs)
-            self._wait(group)
-            return result
-        setattr(obj, name, fenced)
-
-"""Single-request BF16: bind one mHC output to one immutable consumer graph.
-
-The first dispatch hands out an independent value. Its consumer can use the
-producer's storage for capture, including the changed-input and restore checks.
-Only after that setup does a later dispatch hand out the actual graph tensor.
-All expert and KDA outputs are still cloned. No layer-to-layer aliasing.
-"""
-_feed_seen = set()
+"""DFlash2 greedy-only support for the dedicated TP8 trial, no CUDA sampling JIT."""
 
 
-class _NightFeed:
-    def __init__(self, value, key):
-        self.value = value
-        self.key = key
-        self.first = value.clone()
-        self.bound = False
-        self.checked = False
+def _night_draft_warmup(original_fn, self):
+    from sglang.srt.speculative.dflash_worker_v2 import SIMULATE_ACC_LEN
+    if (type(self.draft_model).__name__ != "DFlash2DraftModel" or self.block_size != 8
+            or SIMULATE_ACC_LEN > 0 or self.use_compact_draft_cache):
+        raise RuntimeError("Need the real eight-position DFlash2 worker without simulated acceptance")
+    # DFlash's sampling rehearsal calls a CUDA-only JIT op on this image.
+    # This server refuses non-greedy requests. Use the same base-runner
+    # prewarm as platforms on which sampled DFlash verification is absent.
+    # Route to SGLang's eager code and the Kunlun registered ops for the
+    # positions, causal greedy acceptance and bonus. No acceptance override.
+    _draft_setup(self)
+    _draft_install_plan(self)
+    self._use_triton_prepare_block = False
+    self._use_triton_accept_bonus = False
+    self._use_triton_compact_rebuild = False
+    self._use_fused_kv_materialize = False
+    print(f"NIGHT_GREEDY {self.device} block=8 real_acceptance=1", flush=True)
+    return self.model_runner.prewarm_sampling()
 
 
-def _feed_publish(layer, mlp, boundary):
-    # Only called after _boundary_dispatch validated shape, caller, layer,
-    # lifetime of the residual, thread and stream. Never lend an MLA input.
-    value = boundary.out[3]
-    if mlp:
-        if layer.layer_id < 3 or type(layer.mlp).__name__ != "DeepseekV2MoE":
-            return value.clone()
-        consumer = layer.mlp
-    else:
-        if not layer.is_linear_attn or type(layer.self_attn).__name__ != "Glm5NextLinearAttention":
-            return value.clone()
-        consumer = layer.self_attn
-    link = getattr(consumer, "_night_feed", None)
-    if link is None:
-        if not (value.shape == (1,4096) and value.is_contiguous() and value.dtype == torch.bfloat16
-                and value.data_ptr() != boundary.residual.data_ptr()):
-            raise RuntimeError("Unexpected boundary activation")
-        link = consumer._night_feed = _NightFeed(value, (layer.layer_id, mlp))
-        return link.first
-    if link.value is not value or not link.bound:
-        return value.clone()
-    return value
+def _night_require_greedy(original_fn, self, batch):
+    info = batch.sampling_info
+    if info is not None and not info.is_all_greedy:
+        raise RuntimeError("DFlash2 diagnostic requests must be greedy")
+    return original_fn(self, batch)
 
 
-def _feed_bind(consumer, x):
-    link = getattr(consumer, "_night_feed", None)
-    if link is None or link.first is not x or link.bound:
-        return None
-    if not _night_same_bits(x, link.value):
-        raise RuntimeError("Input changed between normalization and graph setup")
-    link.first = None
-    link.bound = True
-    return link.value
+if _GLM_MHC:
+    plugin_hook(
+        "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2.prewarm_sampling",
+        type=HookType.AROUND,
+    )(_night_draft_warmup)
+    plugin_hook(
+        "sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2._validate_phase1_sampling_support",
+        type=HookType.AROUND,
+    )(_night_require_greedy)
+
+"""Greedy DFlash2, one short request. Only the private draft runner is changed."""
+from types import MethodType as _DraftMethod
+import torch
 
 
-def _feed_confirm(module, x, storage):
-    # This is the first *subsequent* real token, after all setup checks.
-    link = getattr(module, "_night_feed", None)
-    if link is None or not link.bound or link.checked:
-        return
-    if x is not link.value or x is not storage or link.key in _feed_seen:
-        raise RuntimeError("Expected a unique direct activation path")
-    link.checked = True
-    _feed_seen.add(link.key)
-    if len(_feed_seen) == 76:
-        if ({i for i, mlp in _feed_seen if mlp} != set(range(3,45))
-                or len({i for i, mlp in _feed_seen if not mlp and 0 <= i < 45}) != 34):
-            raise RuntimeError("Unexpected KDA or MoE graph count")
-        print(f"NIGHT_FEED {x.device} kda=34 moe=42 direct OK", flush=True)
+def _draft_write_rows(pool, layer, slots, keys, values):
+    idx = layer.layer_id - pool.start_layer
+    if not (0 <= idx < 5 and len(pool.k_buffer) == len(pool.v_buffer) == 5):
+        raise ValueError("Unknown draft layer")
+    k, v = pool.k_buffer[idx], pool.v_buffer[idx]
+    n = slots.numel()
+    if not (1 <= n <= 2048 and slots.shape == (n,) and slots.dtype in (torch.int32, torch.int64)
+            and k.shape == v.shape and k.shape[1:] == (1, 128)
+            and keys.shape == values.shape == (n, 1, 128)
+            and k.dtype == v.dtype == keys.dtype == values.dtype == torch.bfloat16
+            and k.device == v.device == keys.device == values.device == slots.device):
+        raise ValueError("Expected NHD BF16 draft rows on one device")
+    rows = slots.long()
+    # The short experiment has no padding, shared slots or folded branches.
+    ids = rows.tolist()
+    if min(ids) <= 0 or max(ids) >= k.size(0) or len(set(ids)) != n:
+        raise ValueError("Invalid physical draft slot")
+    k.index_copy_(0, rows, keys.contiguous())
+    v.index_copy_(0, rows, values.contiguous())
+    return k, v
 
-"""Native decode only. Fused, fixed-width mHC post with unchanged reference checks."""
-_residual_lib = None
-_residual_sites = set()
+
+def _draft_rows(pool, layer, loc_info, cache_k, cache_v, k_scale=None, v_scale=None,
+                layer_id_override=None, dcp_kv_mask=None):
+    from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
+    slots, swa, full = unwrap_write_loc(loc_info)
+    if any(x is not None for x in (layer_id_override, dcp_kv_mask, swa, full)):
+        raise ValueError("Unexpected draft translation or distributed writes")
+    _draft_write_rows(pool, layer, slots, cache_k, cache_v)
 
 
-def _post_call(x, residual, comb, post):
-    global _residual_lib
-    if _residual_lib is None:
-        lib = _night_ctypes.CDLL("/models/night_residual.so")
-        lib.night_residual.argtypes = [_night_ctypes.c_void_p]*5+[
-            _night_ctypes.c_int, _night_ctypes.c_void_p]
-        lib.night_residual.restype = None
-        _residual_lib = lib
-    result = torch.empty_like(residual)
-    _residual_lib.night_residual(x.data_ptr(), residual.data_ptr(), comb.data_ptr(), post.data_ptr(),
-                                 result.data_ptr(), _POST_PAIR, torch.cuda.current_stream().cuda_stream)
+def _draft_prefix(pool, layer, loc_2d, commit_lens, cache_k, cache_v,
+                  k_scale=None, v_scale=None, layer_id_override=None):
+    if not (loc_2d.shape == (1, 8) and commit_lens.shape == (1,)
+            and commit_lens.dtype in (torch.int32, torch.int64)
+            and layer_id_override is None and cache_k.shape == cache_v.shape == (8, 1, 128)):
+        raise ValueError("Unexpected DFlash2 prefix layout")
+    n = int(commit_lens.item())
+    if n < 1 or n > 8:
+        raise ValueError("Invalid draft prefix length")
+    _draft_write_rows(pool, layer, loc_2d[0, :n], cache_k[:n], cache_v[:n])
+
+
+def _draft_read(q, k, v, slots, scale):
+    # One KV head per lane, shared by all four Q heads. For DFlash2 all
+    # eight queries see all eight proposal positions. The short suite fits
+    # within the full sliding window, so there is no left-edge truncation.
+    key = k.index_select(0, slots).view(-1, 128).float()
+    value = v.index_select(0, slots).view(-1, 128).float()
+    weights = torch.softmax((q.reshape(32, 128).float() @ key.T) * scale, dim=-1)
+    return (weights @ value).to(q.dtype).view(8, 512)
+
+
+def _draft_extend(backend, q, k, v, layer, forward_batch, save_kv_cache=True,
+                  q_rope=None, k_rope=None, sinks=None, **kw):
+    batch = forward_batch
+    if not (batch.forward_mode.is_target_verify() and batch.batch_size == 1
+            and batch.seq_lens.shape == batch.req_pool_indices.shape == (1,)
+            and batch.out_cache_loc.shape == batch.positions.shape == (8,)
+            and layer.attn_type.name == "ENCODER_ONLY" and not layer.is_cross_attention
+            and layer.tp_q_head_num == 4 and layer.tp_k_head_num == 1
+            and layer.head_dim == layer.v_head_dim == 128
+            and abs(layer.scaling - 128**-0.5) < 1e-7
+            and layer.sliding_window_size == 2047
+            and save_kv_cache and q_rope is None and k_rope is None and sinks is None
+            and not any(value is not None for value in kw.values())
+            and q.numel() == 8*512 and k.numel() == v.numel() == 8*128
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16):
+        raise ValueError("Only private noncausal DFlash2 short attention is supported")
+    length = int(batch.seq_lens.item())
+    row = int(batch.req_pool_indices.item())
+    table = backend.req_to_token_pool.req_to_token
+    if not (0 < length <= 2048-8 and 0 <= row < table.shape[0]
+            and batch.positions.tolist() == list(range(length, length+8))):
+        raise ValueError("Unexpected draft request or absolute positions")
+    slots = table[row, :length+8].long()
+    pool = backend.token_to_kv_pool
+    ids = slots.tolist()
+    if not (len(ids) == len(set(ids)) == length+8 and min(ids) > 0
+            and max(ids) < len(pool.k_buffer[0]) and ids[-8:] == batch.out_cache_loc.tolist()):
+        raise ValueError("Draft mapping disagrees with this request")
+    key, value = _draft_write_rows(pool, layer, batch.out_cache_loc,
+                                   k.view(8, 1, 128), v.view(8, 1, 128))
+    result = _draft_read(q, key, value, slots, layer.scaling)
+    seen = backend._night_draft_seen
+    if layer.layer_id not in seen:
+        seen.add(layer.layer_id)
+        if len(seen) == 5:
+            print(f"NIGHT_DENSE {q.device} layers=5 noncausal=1", flush=True)
     return result
 
 
-def _post_graph(layer_id, stage, x, residual, comb, post):
-    if not (x.is_cuda and x.device.index==torch.cuda.current_device() and not torch.is_grad_enabled()
-            and x.shape==(1,4096) and residual.shape==(1,16384)
-            and comb.shape==(1,16) and post.shape==(1,4)
-            and x.dtype==residual.dtype==torch.bfloat16 and comb.dtype==post.dtype==torch.float32
-            and x.device==residual.device==comb.device==post.device
-            and all(t.is_contiguous() for t in (x,residual,comb,post))
-            and 0<=layer_id<45 and stage in ("mlp","end")):
-        raise RuntimeError("Unexpected post graph binding")
-    _residual_sites.add((layer_id,stage))
-    return _post_call(x, residual, comb, post)
-
-_POST_PAIR = 1
-
-"""Keep projection and arithmetic order. Broadcast three immutable layer scales once."""
-def _expanded_scales(scale):
-    if scale.shape!=(3,) or scale.dtype!=torch.float32:
-        raise ValueError("Unexpected mHC scale")
-    return torch.cat((scale[:1].expand(4),scale[1:2].expand(4),scale[2:].expand(16)))
+def _draft_lattice(self, *, candidate_ids, unary_logits, hidden_states, anchor_token_ids):
+    if not (self.top_k == 16 and candidate_ids.shape == unary_logits.shape == (1, 7, 16)
+            and anchor_token_ids.numel() == 1 and hidden_states.shape == (1, 7, 4096)):
+        raise ValueError("Unexpected DFlash2 selector layout")
+    hidden = self.hidden_projection(hidden_states)
+    pred_ids = torch.cat((anchor_token_ids.reshape(1, 1, 1).expand(1, 1, 16),
+                          candidate_ids[:, :-1]), dim=1)
+    pred = self.predecessor_codebook[pred_ids] * hidden[:, :, None]
+    succ = self.successor_codebook[candidate_ids]
+    return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", pred, succ)
 
 
-def _affine_pre(x,fn,factors,bias,joined):
-    flat=x.view(1,16384).float()
-    inv=torch.rsqrt(flat.square().mean(-1,keepdim=True)+1e-5)
-    mixes=torch.nn.functional.linear(flat,fn)*inv
-    shifted=mixes*factors+bias
-    if joined:
-        gates=torch.sigmoid(shifted[:,:8])
-        pre=gates[:,:4]+1e-6
-        post=2.*gates[:,4:8]
+def _draft_path(self, *, candidate_ids, scores, uniforms, temperatures, greedy_mask):
+    if not (candidate_ids.shape == (1, 7, 16) and scores.shape == (1, 7, 16, 16)
+            and greedy_mask.shape == (1,) and greedy_mask.item()):
+        raise ValueError("Greedy DFlash2 path required")
+    choices = scores.argmax(dim=-1)
+    path = [choices[:, 0, 0]]
+    for i in range(1, 7):
+        path.append(choices[:, i].gather(1, path[-1][:, None])[:, 0])
+    indices = torch.stack(path, dim=1)
+    tokens = candidate_ids.gather(2, indices.unsqueeze(-1)).squeeze(-1)
+    probs = torch.zeros_like(scores[:, :, 0], dtype=torch.float32)
+    probs.scatter_(2, indices.unsqueeze(-1), 1.)
+    return tokens, probs
+
+
+def _draft_setup(worker):
+    runner = worker.draft_model_runner
+    pool, backend = runner.token_to_kv_pool, runner.attn_backend
+    target = worker.target_worker.model_runner
+    if not (runner is not target and pool is not target.token_to_kv_pool
+            and backend is not target.attn_backend and backend.token_to_kv_pool is pool
+            and type(pool).__name__ == "KunlunMHATokenToKVPool"
+            and type(backend).__name__ == "KunlunAttentionBackend"
+            and worker.selector is worker.draft_model.candidate_selector and worker.selector is not None
+            and len(worker.draft_model.layers) == 5 and worker._draft_sampler is None):
+        raise RuntimeError(f"Unexpected draft runner {type(pool).__name__} {type(backend).__name__}")
+    pool.set_kv_buffer = _DraftMethod(_draft_rows, pool)
+    pool.set_kv_buffer_prefix_valid = _DraftMethod(_draft_prefix, pool)
+    backend.forward_extend = _DraftMethod(_draft_extend, backend)
+    backend._night_draft_seen = set()
+    for layer in worker.draft_model.layers:
+        layer.self_attn.use_table_qk_norm_rope = False
+    worker.selector.build_lattice = _DraftMethod(_draft_lattice, worker.selector)
+    worker.selector.sample_path = _DraftMethod(_draft_path, worker.selector)
+
+"""Per-batch plan for the private DFlash2 dense path. Never used on the target."""
+import torch
+
+
+class _DraftPlan:
+    def __init__(self, backend, batch):
+        info = batch.spec_info
+        if not (batch.forward_mode.is_target_verify() and batch.batch_size == 1
+                and type(info).__name__ == "DFlashVerifyInput" and info.topk == 1
+                and info.draft_token_num == 8 and info.custom_mask is None
+                and info.ragged_verify_layout is None and batch.input_ids.shape == (8,)
+                and batch.seq_lens.shape == batch.req_pool_indices.shape == (1,)
+                and batch.out_cache_loc.shape == batch.positions.shape == (8,)
+                and all(x.dtype in (torch.int32, torch.int64) for x in (
+                    batch.seq_lens, batch.req_pool_indices, batch.out_cache_loc, batch.positions))):
+            raise ValueError("Only a single unpadded dense draft block is supported")
+        n = int(batch.seq_lens.item())
+        row = int(batch.req_pool_indices.item())
+        table = backend.req_to_token_pool.req_to_token
+        if not (0 <= row < len(table) and 0 < n <= 2040
+                and batch.positions.tolist() == list(range(n, n+8))):
+            raise ValueError("Draft plan is outside the current request")
+        self.slots = table[row, :n+8].long().clone()
+        ids = self.slots.tolist()
+        if not (len(ids) == len(set(ids)) == n+8 and min(ids)>0
+                and max(ids) < len(backend.token_to_kv_pool.k_buffer[0])
+                and ids[-8:] == batch.out_cache_loc.tolist()):
+            raise ValueError("Invalid draft request mapping")
+        self.batch = batch
+        self.next_layer = 0
+
+
+def _draft_init_plan(backend, forward_batch):
+    last = backend.forward_metadata
+    if last is not None and not (isinstance(last, _DraftPlan) and last.next_layer == 5):
+        raise RuntimeError("Incomplete or incompatible draft plan")
+    backend.forward_metadata = _DraftPlan(backend, forward_batch)
+
+
+def _draft_planned(backend, q, k, v, layer, forward_batch, *args, **kwargs):
+    plan = backend.forward_metadata
+    if not (isinstance(plan, _DraftPlan) and plan.batch is forward_batch
+            and plan.next_layer == layer.layer_id and 0 <= layer.layer_id < 5
+            and torch.equal(plan.slots[-8:], forward_batch.out_cache_loc.long())):
+        raise RuntimeError("Incorrect DFlash2 batch, layer or slots")
+    out = _draft_extend(backend, q, k, v, layer, forward_batch, *args, **kwargs)
+    plan.next_layer += 1
+    if plan.next_layer == 5:
+        plan.batch = None
+    return out
+
+
+def _draft_install_plan(worker):
+    backend = worker.draft_model_runner.attn_backend
+    if backend.forward_extend.__func__ is not _draft_extend or backend.forward_metadata is not None:
+        raise RuntimeError("Require isolated eager DFlash2 attention")
+    backend.init_forward_metadata = _DraftMethod(_draft_init_plan, backend)
+    backend.forward_extend = _DraftMethod(_draft_planned, backend)
+
+
+def _draft_topk(original_fn, scores, k):
+    if not (scores.ndim == 2 and scores.size(0) == 7 and k == 16):
+        raise ValueError("Unexpected draft candidate scores")
+    return torch.topk(scores, k, dim=-1, sorted=True)
+
+
+def _draft_qk_norm(original_fn, q, k, q_norm, k_norm, head_dim, alt_stream=None, allow_inplace=True):
+    return original_fn(q, k, q_norm, k_norm, head_dim, alt_stream=alt_stream, allow_inplace=False)
+
+
+if _GLM_MHC:
+    plugin_hook("sglang.srt.models.dflash._radix_topk", type=HookType.AROUND)(_draft_topk)
+    plugin_hook("sglang.srt.models.dflash.apply_qk_norm", type=HookType.AROUND)(_draft_qk_norm)
+
+"""Private TP8 DFlash2 target verification. No prefill or decode dispatch."""
+_night_target_eight = ContextVar("night_target_eight", default=False)
+_night_eight_lib = None
+_night_eight_checked = set()
+
+
+def _night_eight_supported(x, fn, scale, bias, cfg):
+    return (_night_target_eight.get() and not _decode.get() and not torch.is_grad_enabled()
+            and x.shape == (8, 16384) and x.dtype == torch.bfloat16
+            and x.is_cuda and x.is_contiguous() and x.device.index == torch.cuda.current_device()
+            and cfg.hc_mult == 4 and cfg.hc_sinkhorn_iters == 20
+            and cfg.rms_norm_eps == 1e-5 and cfg.hc_eps == 1e-6
+            and fn.shape == (24, 16384) and scale.shape == (3,) and bias.shape == (24,)
+            and fn.dtype == scale.dtype == bias.dtype == torch.float32
+            and x.device == fn.device == scale.device == bias.device)
+
+
+"""Diagnostic mHC. Run the exact native single-row formula on eight positions.
+
+Each row is independent at this boundary. Attention, recurrence, expert routing,
+commit lengths, scores, and greedy sampling are left entirely to the worker.
+"""
+
+
+"""Test retaining single-row normalization order in a wider target graph."""
+_packed_lib=None
+
+
+def _target_rows_normalize(z):
+    global _packed_lib
+    if not (z.shape==(8,4,4) and z.dtype==torch.float32 and z.is_cuda and z.is_contiguous()
+            and z.device.index==torch.cuda.current_device()):
+        raise RuntimeError("Invalid eight-row single-order input")
+    if _packed_lib is None:
+        lib=_night_ctypes.CDLL("/models/night_sink.so")
+        lib.night_batch.argtypes=[_night_ctypes.c_void_p,_night_ctypes.c_void_p,
+                                  _night_ctypes.c_int,_night_ctypes.c_void_p]
+        lib.night_batch.restype=None
+        _packed_lib=lib
+    result=torch.empty_like(z)
+    _packed_lib.night_batch(z.data_ptr(),result.data_ptr(),8,torch.cuda.current_stream().cuda_stream)
+    return result
+
+
+def _target_packed_impl(x,fn,scale,bias,split):
+    flat=x.view(8,16384).float()
+    if split:
+        mixes=[]
+        for i in range(8):
+            row=flat[i:i+1]
+            inv=torch.rsqrt(row.square().mean(-1,keepdim=True)+1e-5)
+            mixes.append(torch.nn.functional.linear(row,fn)*inv)
+        mixes=torch.cat(mixes,dim=0)
     else:
-        pre=torch.sigmoid(shifted[:,:4])+1e-6
-        post=2.*torch.sigmoid(shifted[:,4:8])
-    comb=_night_sink(shifted[:,8:].view(1,4,4).softmax(-1)+1e-6)
-    weighted=(pre.unsqueeze(-1)*flat.view(1,4,4096)).sum(1).to(x.dtype)
+        inv=torch.rsqrt(flat.square().mean(-1,keepdim=True)+1e-5)
+        mixes=torch.nn.functional.linear(flat,fn)*inv
+    pre=torch.sigmoid(mixes[:,:4]*scale[0]+bias[:4])+1e-6
+    post=2.*torch.sigmoid(mixes[:,4:8]*scale[1]+bias[4:8])
+    logits=mixes[:,8:].view(8,4,4)*scale[2]+bias[8:].view(4,4)
+    comb=_target_rows_normalize(logits.softmax(-1)+1e-6)
+    weighted=(pre.unsqueeze(-1)*flat.view(8,4,4096)).sum(1).to(x.dtype)
     return post.unsqueeze(-1),comb,weighted
 
-"""Only immutable KDA slot and row offsets are shared within one decode step.
 
-The two device buffers are private to one backend and stream. Each layer's
-convolution and recurrent cache remains separate. Capturing a graph exercises
-other slots, so always refresh the live indices after every initial capture.
+def _night_eight_impl(x, fn, scale, bias):
+    return _target_packed_impl(x, fn, scale, bias, False)
+
+
+def _night_eight_reference(x, fn, scale, bias):
+    rows = [_night_pre_reference(x[i:i+1], fn, scale, bias) for i in range(8)]
+    return tuple(torch.cat(column, dim=0) for column in zip(*rows, strict=True))
+
+
+_night_eight_graph = _NightReplay(_night_eight_impl)
+
+
+def _night_eight_pre(x, fn, scale, bias):
+    post, comb, weighted = _night_eight_graph(x, fn, scale, bias)
+    return _check_eight_pre(x,fn,scale,bias,post,comb,weighted)
+
+
+def _check_eight_pre(x,fn,scale,bias,post,comb,weighted):
+    key = fn.data_ptr()
+    if key not in _night_eight_checked:
+        ref = _night_eight_reference(x, fn, scale, bias)
+        if len(_night_eight_checked) >= 90 or len(ref) != 3:
+            raise RuntimeError("Unexpected target mHC weights or outputs")
+        for name, a, b in zip(("post", "comb", "layer_input"), (post, comb, weighted), ref):
+            if not _night_same_bits(a, b):
+                raise RuntimeError(f"Target width eight mHC mismatch in {name}")
+        _night_eight_checked.add(key)
+        if len(_night_eight_checked) == 90:
+            print(f"NIGHT_EIGHT {x.device} weights=90 bits OK native_rows=8 packed=1", flush=True)
+    return weighted, comb.view(8, 16), post.view(8, 4), False
+
+"""Width-eight target only. One graph per layer, with no shared output buffer."""
+_draft_expert_checked = set()
+
+
+def _draft_experts(original, module, x):
+    from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
+
+    def _night_verify_expert(value):
+        # The native caller can loan a residual buffer to the expert. It must
+        # not be captured or overwritten on replay of this private graph.
+        with moe_output_buffer_ctx(None):
+            return (original(module,value.clone()),)
+
+    replay = getattr(module,"_night_verify_moe",None)
+    if replay is None:
+        if module.layer_id not in range(3,45) or module.layer_id in _draft_expert_checked:
+            raise RuntimeError("Unexpected target MoE layer")
+        replay = _NightReplay(_night_verify_expert)
+        first = replay(x)[0]
+        # Include a sign change, a different row order and restoration.
+        # The last repeat also catches a returned tensor aliasing graph scratch.
+        for value in (-x, torch.cat((x[4:],x[:4]),dim=0), x):
+            expected = _night_verify_expert(value)[0]
+            seen = replay(value)[0]
+            if not _night_same_bits(expected,seen):
+                raise RuntimeError(f"Target MoE replay mismatch {module.layer_id}")
+        if not _night_same_bits(first,seen):
+            raise RuntimeError("Target expert output changed during replay")
+        module._night_verify_moe = replay
+        replay._night_draft_again = False
+        return first
+
+    value = replay(x)[0]
+    if not replay._night_draft_again:
+        if not _night_same_bits(value,_night_verify_expert(x)[0]):
+            raise RuntimeError(f"Target MoE second block mismatch {module.layer_id}")
+        _draft_expert_checked.add(module.layer_id)
+        replay._night_draft_again = True
+        if _draft_expert_checked == set(range(3,45)):
+            print(f"NIGHT_EXPERT {x.device} layers=42 width=8 twice OK", flush=True)
+    return value
+
+_TP_ROWS = 2
+"""Only the TP8 target worker's 90 BF16 decoder reductions may be split."""
+_tp_progress = ContextVar("night_target_reductions",default=None)
+_tp_verified = False
+
+
+def _tp_start():
+    if _tp_progress.get() is not None or _TP_ROWS not in (1,2,4):
+        raise RuntimeError("Unexpected target reduction scope")
+    return _tp_progress.set([])
+
+
+def _tp_finish():
+    global _tp_verified
+    rows = _tp_progress.get()
+    if len(rows) != 90 or len(set(rows))!=1:
+        raise RuntimeError(f"Target TP reduction coverage {len(rows)}/90")
+    if not _tp_verified:
+        print(f"NIGHT_SUBROWS {rows[0]} width={_TP_ROWS} verified=90 OK",flush=True)
+        _tp_verified = True
+
+
+def _tp_reduce_local(fn, team, x, width):
+    # Only mutate slices of the caller tensor if the stock primitive does.
+    # A communicator may reuse an out-of-place scratch immediately.
+    outputs = []
+    for part in x.split(width):
+        out = fn(team,part)
+        if (out.shape != part.shape or out.device!=part.device or out.dtype!=part.dtype):
+            raise RuntimeError("Unexpected reduction output")
+        if out.data_ptr()!=part.data_ptr():
+            outputs.append(out.clone())
+    if outputs and len(outputs)!=8//width:
+        raise RuntimeError("Inconsistent collective aliasing")
+    return torch.cat(outputs) if outputs else x
+
+
+def _tp_target_reduce(original_fn, self, input_):
+    active = _tp_progress.get()
+    if active is None:
+        return original_fn(self,input_)
+    if not (_night_target_eight.get() and not _decode.get() and not torch.is_grad_enabled()
+            and self.world_size==8 and input_.shape==(8,4096) and input_.dtype==torch.bfloat16
+            and input_.is_cuda and input_.is_contiguous() and len(active)<90):
+        raise RuntimeError("Unexpected target TP reduction")
+    # Verify the first full block at every site. All ranks do exactly the
+    # same extra comparisons, irrespective of any diagnostic file marker.
+    scratch = input_.clone() if not _tp_verified and _TP_ROWS>1 else None
+    result = _tp_reduce_local(original_fn,self,input_,_TP_ROWS)
+    if scratch is not None:
+        ref = _tp_reduce_local(original_fn,self,scratch,1)
+        if not _night_same_bits(result,ref):
+            raise RuntimeError(f"Target TP sum changed at site {len(active)}")
+    active.append(input_.device)
+    return result
+
+
+if _GLM_MHC:
+    plugin_hook("sglang.srt.distributed.parallel_state.GroupCoordinator.all_reduce",
+                type=HookType.AROUND)(_tp_target_reduce)
+
+"""Per-layer graphs for a single eight-token target verification.
+
+Only borrow the three mHC inputs of the next operation in the same layer.
+The model's outgoing stream and both normalized activations remain independent.
+Neither a TP sum nor a recurrent update is part of a capture.
 """
-from contextvars import ContextVar as _SlotContext
-
-_slot_scope = _SlotContext("night_kda_metadata", default=None)
-_slots_verified = False
+_bound_pass = ContextVar("night_target_boundaries",default=None)
+_bound_checked = set()
 
 
-def _slot_storage(backend, owner, meta):
-    shared = getattr(backend, "_night_slot_storage", None)
-    slot, starts = meta.mamba_cache_indices, meta.query_start_loc
-    if shared is None:
-        shared = backend._night_slot_storage = (
-            owner, slot.contiguous().clone(), starts.contiguous().clone())
-    else:
-        if owner != shared[0] or slot.dtype != shared[1].dtype or starts.dtype != shared[2].dtype:
-            raise RuntimeError("Changed KDA slot storage owner")
-        shared[1].copy_(slot)
-        shared[2].copy_(starts)
-    return shared[1:]
+def _bound_post(x, old):
+    from sglang.kernels.ops.layernorm import mhc as mhc_ref
+    result=mhc_ref._mhc_post_torch(x,old.residual.view(8,4,4096),old.post.view(8,4,1),
+                                   old.comb.view(8,4,4))
+    return result.view(8,16384)
 
 
-class _SlotStep:
-    def __init__(self):
-        self.layers = set()
-        self.refreshes = 0
-
-    def consume(self, layer, graph, x, slot, starts, fresh):
-        if layer in self.layers or not 0 <= layer < 45 or len(self.layers) >= 34:
-            raise RuntimeError("Unexpected KDA layer")
-        first = not self.layers
-        if first:
-            self.fresh = fresh
-            self.slot, self.starts = slot, starts
-            self.dst_slot, self.dst_starts = graph.slot, graph.starts
-        elif (self.fresh != fresh or self.slot is not slot or self.starts is not starts
-              or self.dst_slot is not graph.slot or self.dst_starts is not graph.starts):
-            raise RuntimeError("Metadata changed within one KDA step")
-        self.layers.add(layer)
-        refresh = first or fresh
-        self.refreshes += int(refresh)
-        result = graph.replay(x, slot, starts, refresh)
-        if not _slots_verified and not (_night_same_bits(slot, graph.slot)
-                                        and _night_same_bits(starts, graph.starts)):
-            raise RuntimeError("KDA metadata modified during replay")
-        return result
-
-    def finish(self):
-        global _slots_verified
-        if len(self.layers) != 34 or self.refreshes != (34 if self.fresh else 1):
-            raise RuntimeError("Incomplete KDA step")
-        if not self.fresh and not _slots_verified:
-            print(f"NIGHT_META {self.slot.device} layers=34 refresh=1 OK", flush=True)
-            _slots_verified = True
+def _bound_post_reference(x, old):
+    return torch.cat([_night_post_impl(x[i:i+1],old.residual[i:i+1],
+                                      old.comb[i:i+1],old.post[i:i+1])[0] for i in range(8)])
 
 
-def _slot_forward(fn, *args, **kwargs):
-    if not _decode.get():
-        return fn(*args, **kwargs)
-    if _slot_scope.get() is not None:
-        raise RuntimeError("Nested KDA decode")
-    step = _SlotStep()
-    token = _slot_scope.set(step)
-    try:
-        result = fn(*args, **kwargs)
-        step.finish()
-        return result
-    finally:
-        _slot_scope.reset(token)
+class _TargetBoundary(_NightReplay):
+    def __init__(self, key, x, weights, norm, prev):
+        self.key=key
+        self.owner=(threading.get_ident(),x.device,torch.cuda.current_stream())
+        self.weights=weights
+        self.norm=norm
+        self.norm_weight=norm.weight if norm is not None else None
+        self.prev=prev
+        self.calls=0
+
+        def impl(value):
+            streams=value if prev is None else _bound_post(value,prev)
+            if not weights:
+                return (streams,)
+            post,comb,weighted=_night_eight_impl(streams,*weights)
+            normed=norm(weighted) if norm is not None else weighted
+            return streams,post,comb,weighted,normed
+
+        self.impl=impl
+        self._capture((x,))
+        self.residual=self.out[0]
+        if weights:
+            self.post=self.out[1].view(8,4)
+            self.comb=self.out[2].view(8,16)
+        changed=-x
+        self.run(changed)
+        self.check(changed,False)
+
+    def matches(self,x,weights,norm,prev):
+        return (self.prev is prev and self.norm is norm
+                and (norm is None or norm.weight is self.norm_weight)
+                and self.owner==(threading.get_ident(),x.device,torch.cuda.current_stream())
+                and len(weights)==len(self.weights) and all(a is b for a,b in zip(weights,self.weights)))
+
+    def run(self,x):
+        self.buf[0].copy_(x)
+        self.graph.replay()
+
+    def check(self,x,register):
+        ref=x if self.prev is None else _bound_post_reference(x,self.prev)
+        if not _night_same_bits(self.residual,ref):
+            raise RuntimeError(f"Target boundary residual mismatch {self.key}")
+        if self.weights:
+            post,comb,weighted,normed=self.out[1:]
+            if register:
+                # Same first-use checks and per-weight counters as the unbound trial.
+                if self.weights[0].data_ptr() in _night_eight_checked:
+                    raise RuntimeError("Unexpected shared target mHC weights")
+                _check_eight_pre(ref,*self.weights,post,comb,weighted)
+            else:
+                values=_night_eight_reference(ref,*self.weights)
+                if not all(_night_same_bits(a,b) for a,b in zip(self.out[1:4],values,strict=True)):
+                    raise RuntimeError(f"Target boundary input mismatch {self.key}")
+            expected=self.norm(weighted.clone()) if self.norm is not None else weighted
+            if not _night_same_bits(normed,expected):
+                raise RuntimeError(f"Target boundary norm mismatch {self.key}")
+
+
+def _bound_target(state,x,norm,residual,stage):
+    seq=_bound_pass.get()
+    layer=getattr(state.hc_attn_pre,"__self__",None)
+    if not (seq is not None and _night_target_eight.get() and not _decode.get()
+            and type(layer).__name__=="Glm5NextDecoderLayer" and not layer.is_nextn
+            and getattr(state.hc_ffn_pre,"__self__",None) is layer and state.hc_mult==4
+            and 0<=layer.layer_id<45 and stage in (0,1,2) and len(seq)==3*layer.layer_id+stage
+            and not torch.is_grad_enabled() and x.is_cuda and x.dtype==torch.bfloat16
+            and x.shape==(8,16384 if stage==0 else 4096)
+            and (norm is None or type(norm).__name__=="RMSNorm")):
+        raise RuntimeError("Unexpected target boundary or order")
+    key=layer.layer_id,stage
+    attrs=("_night_target_attn","_night_target_mlp","_night_target_end")
+    prev=getattr(state,attrs[stage-1],None) if stage else None
+    if stage and not (prev is not None and prev.residual is residual and prev.comb is state.h_res
+                      and prev.post is state.h_post and prev.key==(layer.layer_id,stage-1)):
+        raise RuntimeError("Unowned target boundary input")
+    weights=_boundary_weights(layer,stage==1) if stage!=2 else ()
+    graph=getattr(state,attrs[stage],None)
+    if graph is None:
+        if weights and not _night_eight_supported(residual if stage else x,*weights,layer.config):
+            raise RuntimeError("Unsupported eight-row target weights")
+        graph=_TargetBoundary(key,x,weights,norm,prev)
+        setattr(state,attrs[stage],graph)
+    elif graph.key!=key or not graph.matches(x,weights,norm,prev):
+        raise RuntimeError("Changed target boundary binding")
+    graph.run(x)
+    if graph.calls<2:
+        graph.check(x,graph.calls==0)
+        graph.calls+=1
+        if graph.calls==2:
+            if key in _bound_checked:
+                raise RuntimeError("Duplicate target boundary")
+            _bound_checked.add(key)
+            if len(_bound_checked)==135:
+                print(f"NIGHT_PACKLINK {x.device} reads=90 posts=90 twice OK",flush=True)
+    seq.append(key)
+    if stage==2:
+        return graph.residual.clone()
+    state.h_res,state.h_post=graph.comb,graph.post
+    return graph.out[-1].clone(),graph.residual
+
+"""Exclusive host timings on two extra DFlash requests in the isolated server.
+
+Install the observers only when the marker for the post-measurement prefill
+appears. Never time the measured suite. The short server exits after profiling.
+Wait once per diagnostic block at the end, never between TP operations.
+"""
+import json as _dt_json
+import os as _dt_os
+import time as _dt_time
+
+_draft_clock = None
+
+
+class _DraftClock:
+    def __init__(self, worker):
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+        from sglang.srt.layers.layer_boundary.residual.mhc import MHCState
+        self.worker = worker
+        self.owner = threading.get_ident()
+        self.rank = torch.cuda.current_device()
+        self.active = False
+        self.request = self.index = 0
+        model = worker.model_runner.model.model
+        if len(model.layers)!=45 or worker.block_size!=8:
+            raise RuntimeError("Unexpected DFlash clock model")
+        for layer in model.layers:
+            self.wrap(layer.self_attn,"forward","kda" if layer.is_linear_attn else "mla")
+            self.wrap(layer.mlp,"forward","dense" if layer.layer_id<3 else "moe")
+        self.wrap(MHCState,"read_attn_input","read")
+        self.wrap(MHCState,"update_and_read_ffn_input","update")
+        self.wrap(MHCState,"apply_post","post")
+        self.wrap(GroupCoordinator,"all_reduce","tp")
+        self.wrap(worker.draft_model_runner,"forward","draft")
+        self.wrap(worker.target_worker,"forward_batch_generation","target")
+        self.wrap(worker,"_accept_block","accept")
+        self.wrap(worker,"_update_target_mamba_state_after_verify","commit")
+        self.wrap(worker,"_append_target_hidden_to_draft_kv_by_loc","write")
+
+    def wrap(self, obj, name, group):
+        fn = getattr(obj,name)
+        def measured(*args,**kwargs):
+            if (not self.active or self.owner!=threading.get_ident()
+                    or (group=="tp" and not _night_target_eight.get())):
+                return fn(*args,**kwargs)
+            parent = self.children
+            self.children = 0
+            start = _dt_time.perf_counter_ns()
+            try:
+                return fn(*args,**kwargs)
+            finally:
+                cost = _dt_time.perf_counter_ns()-start
+                self.times[group] = self.times.get(group,0) + cost-self.children
+                self.calls[group] = self.calls.get(group,0)+1
+                self.children = parent+cost
+        setattr(obj,name,measured)
+
+    def measure(self, fn, batch, args, kwargs):
+        if self.active or self.owner!=threading.get_ident() or not 1<=self.request<=2 or self.index>=32:
+            raise RuntimeError("Unexpected DFlash clock step")
+        self.index+=1
+        self.children,self.times,self.calls = 0,{},{}
+        self.accepted = None
+        self.active = True
+        start = _dt_time.perf_counter_ns()
+        try:
+            value = fn(self.worker,batch,*args,**kwargs)
+        finally:
+            self.active = False
+        end = _dt_time.perf_counter_ns()
+        torch.cuda.synchronize()
+        self.times["drain"] = _dt_time.perf_counter_ns()-end
+        self.times["other"] = end-start-self.children
+        data=dict(rank=self.rank,request=self.request,step=self.index,committed=self.accepted,
+                  counts=self.calls,us={k:round(v/1000,1) for k,v in self.times.items()})
+        line="NIGHT_DTIME "+_dt_json.dumps(data,separators=(",",":"))+"\n"
+        if len(line)>850:
+            raise RuntimeError("DFlash clock record too large")
+        _dt_os.write(1,line.encode("ascii"))
+        return value
+
+
+def _draft_timed(original_fn,self,batch,*args,**kwargs):
+    global _draft_clock
+    extend=batch.forward_mode.is_extend() or batch.is_extend_in_batch
+    if extend and _draft_clock is None and _dt_os.path.isfile("/models/nightctl/profile"):
+        _draft_clock = _DraftClock(self)
+    if _draft_clock is not None:
+        if _draft_clock.worker is not self:
+            raise RuntimeError("Unexpected draft worker replacement")
+        if extend:
+            _draft_clock.request+=1
+        elif not batch.forward_mode.is_idle():
+            return _draft_clock.measure(original_fn,batch,args,kwargs)
+    return original_fn(self,batch,*args,**kwargs)
+
+
+if _GLM_MHC:
+    plugin_hook("sglang.srt.speculative.dflash_worker_v2.DFlashWorkerV2.forward_batch_generation",
+                type=HookType.AROUND)(_draft_timed)

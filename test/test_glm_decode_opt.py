@@ -25,11 +25,6 @@ class TestGlmDecode(unittest.TestCase):
         with patch.object(mhc, "_GLM_MHC", True):
             self.assertEqual(mhc._glm_model_forward(original, None, x, x, batch), "untouched")
             batch.forward_mode.is_decode = lambda: True
-            batch.batch_size = 2
-            self.assertFalse(mhc._glm_model_forward(
-                lambda *args: mhc._decode.get(), None, x, x, batch
-            ))
-            batch.batch_size = 1
             with self.assertRaises(ValueError):
                 mhc._glm_model_forward(Mock(side_effect=ValueError), None, x, x, batch)
             self.assertFalse(mhc._decode.get())

@@ -32,4 +32,4 @@ build() {
 }
 
 build sink_batch.xpu night_sink
-build residual.xpu night_residual
+build sink_eight.xpu night_eight

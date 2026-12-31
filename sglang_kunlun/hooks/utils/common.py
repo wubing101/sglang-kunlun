@@ -172,17 +172,11 @@ def set_gpu_proc_affinity_kunlun(gpu_id: int):
     pid = os.getpid()
     p = psutil.Process(pid)
 
-    if not isinstance(gpu_id,int) or not 0<=gpu_id<8:
-        raise RuntimeError("Expected one local TP8 worker")
-    gpu_numa_node = gpu_id // 4
-    selection = ("0-47,96-143","48-95,144-191")[gpu_numa_node]
-    bind_cores = _parse_cpu_ranges(selection)
-    if not set(bind_cores).issubset(p.cpu_affinity()):
-        raise RuntimeError("Worker affinity would exceed inherited CPUs")
+    gpu_numa_node, bind_cores = _get_gpu_topo_affinity(gpu_id)
+    if not bind_cores:
+        bind_cores = _get_numa_cores(gpu_numa_node or 0)
+
     p.cpu_affinity(bind_cores)
-    if sorted(p.cpu_affinity())!=sorted(bind_cores):
-        raise RuntimeError("Worker CPU affinity check failed")
-    os.write(1, f"NIGHT_NUMA gpu={gpu_id} node={gpu_numa_node} cores={selection} OK\n".encode("ascii"))
     logger.info(
         "Process %s gpu_id %s is running on CPUs: %s",
         pid,

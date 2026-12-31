@@ -225,7 +225,7 @@ class KunlunKDAAttnBackend(KDAAttnBackend):
 
         logger.info(
             "KunlunKDAAttnBackend active: conv1d + recurrence on kunlun_ops / "
-            "xspeedgate_ops, packed decode off, verify unimplemented."
+            "xspeedgate_ops, packed decode off, private DFlash chain enabled."
         )
 
     # ------------------------------------------------------------------ decode
@@ -416,12 +416,313 @@ class KunlunKDAAttnBackend(KDAAttnBackend):
         a: torch.Tensor,
         b: torch.Tensor,
     ):
-        raise NotImplementedError(
-            "Kunlun KDA target_verify is not implemented. Three pieces are "
-            "missing: (1) intermediate_conv_window / intermediate_state_indices "
-            "support in causal_conv1d_update_kunlun, (2) a gamma+1 step verify "
-            "recurrence, (3) torch scatters for "
-            "scatter_mamba_states_after_mtp_verify and "
-            "fused_conv_window_scatter_with_mask. Run K3 without "
-            "--speculative-algorithm until those land."
+        return _draft_kda_verify(self, layer, forward_batch, mixed_qkv, a, b)
+
+"""Single-request KDA state staging for a linear speculative block.
+
+Prototype only. Deliberately separate from deployed hooks. The step function
+must perform ONE ordinary decode update against scratch row 1. Neither the
+rejected suffix nor a failed verification may touch live state. We use the
+scheduler's existing per-step buffers, and only for this exclusive request.
+"""
+import torch
+
+
+class KDACommit:
+    def __init__(self, live, checkpoints, slot, width, row=0):
+        # Each pair carries (conv, temporal). The first two dimensions of
+        # live are [layers, physical_slots], and checkpoints have an extra
+        # step axis after [layers, intermediate_rows].
+        if not (len(live) == len(checkpoints) == 2 and type(width) is int and 1 <= width <= 8
+                and type(slot) is int and type(row) is int and 0 <= row and slot > 0):
+            raise ValueError("Bad KDA verify request")
+        layers = live[0].size(0)
+        if not 1 <= layers <= 34:
+            raise ValueError("Bad layer count")
+        size = scratch_bytes = 0
+        for current, saved in zip(live, checkpoints):
+            if not (current.dim() >= 3 and current.shape[:2] == live[0].shape[:2]
+                    and current.size(1) > slot and saved.dim() == current.dim() + 1
+                    and saved.size(0) == layers and saved.size(1) > row and saved.size(2) >= width
+                    and saved.shape[3:] == current.shape[2:] and current.dtype == saved.dtype
+                    and current.device == saved.device == live[0].device
+                    and current.is_contiguous() and saved.is_contiguous()):
+                raise ValueError("Need dense KDA checkpoints with matching slot geometry")
+            per_layer = current[0, 0].numel() * current.element_size()
+            size += layers * width * per_layer
+            scratch_bytes += 2 * per_layer
+        if size > 192 * 1024**2 or scratch_bytes > 16 * 1024**2:
+            raise ValueError("Checkpoint budget exceeded")
+        if len({v.untyped_storage().data_ptr() for v in (*live, *checkpoints)}) != 4:
+            raise ValueError("Checkpoint alias")
+        self.live = tuple(v[:, slot] for v in live)
+        self.saved = tuple(v[:, row, :width] for v in checkpoints)
+        self.width = width
+        self.layers = layers
+        self.done = set()
+        self.open = True
+
+    def verify_layer(self, layer, step):
+        if (not self.open or type(layer) is not int or not 0 <= layer < self.layers
+                or layer in self.done):
+            self.open = False
+            raise ValueError("Invalid layer or stale block")
+        self.open = False
+        work = tuple(t.new_zeros((2, *t.shape[1:])) for t in self.live)
+        for state, current in zip(work, self.live):
+            state[1].copy_(current[layer])
+        outputs = []
+        for i in range(self.width):
+            outputs.append(step(i, *work).clone())
+            for state, checkpoint in zip(work, self.saved):
+                checkpoint[layer, i].copy_(state[1])
+        result = torch.cat(outputs, dim=1)
+        self.done.add(layer)
+        self.open = True
+        return result
+
+    def commit(self, last_correct_step):
+        # DFlash commits the anchor even when it accepts zero draft tokens.
+        # The scheduler supplies commit_lens - 1, not the number of positions.
+        valid = self.open and len(self.done) == self.layers
+        self.open = False
+        if not (valid and type(last_correct_step) is int and 0 <= last_correct_step < self.width):
+            raise ValueError("Incomplete or invalid commit")
+        for current, saved in zip(self.live, self.saved):
+            current.copy_(saved[:, last_correct_step])
+
+    def cancel(self):
+        self.open = False
+
+"""One-request GLM KDA verification on a scratch copy of one TP lane.
+
+The GLM projection supplies RAW beta in both modes. Call the actual
+single-token decode kernel so it handles sigmoid exactly once. Save both
+states after every position, including the anchor. No accepted length is
+assumed in this computation, and it has no writable access to live state.
+"""
+import torch
+
+if "KDACommit" not in globals():
+    from spec_state import KDACommit
+
+
+def chain_kda(x, gate, beta, initial_conv, initial_ssm, weight, decay, bias,
+              slot, starts):
+    from sglang_kunlun.kernels.causal_conv1d import kda_causal_conv1d_update_kunlun
+    from sglang_kunlun.kernels.k3_recurrent import fused_recurrent_kda_decode
+    width = x.shape[0]
+    if not (1 <= width <= 8 and x.shape == (width, 3072)
+            and beta.numel() == width * 8 and gate.numel() == width * 1024
+            and initial_conv.shape == (3, 3072) and initial_ssm.shape == (8, 128, 128)
+            and weight.shape == (3072, 4) and decay.numel() == 8 and bias.numel() == 1024
+            and slot.shape == (1,) and starts.shape == (2,)
+            and slot.dtype == starts.dtype == torch.int32
+            and weight.dtype == x.dtype == gate.dtype == beta.dtype == torch.bfloat16
+            and decay.dtype == bias.dtype == torch.float32):
+        raise ValueError("Unsupported single-chain TP8 KDA layout")
+    # Never mutate an input to the graph. Scratch row 0 remains reserved.
+    conv = torch.stack((torch.zeros_like(initial_conv), initial_conv))
+    ssm = torch.stack((torch.zeros_like(initial_ssm), initial_ssm))
+    gate = gate.reshape(width, 1024)
+    beta = beta.reshape(width, 8)
+    outputs, history_conv, history_ssm = [], [], []
+    for i in range(width):
+        mixed = kda_causal_conv1d_update_kunlun(
+            x[i:i+1], conv.transpose(-1, -2), weight, None,
+            activation="silu", conv_state_indices=slot)
+        q, k, v = mixed.view(1, 1, 3, 8, 128).unbind(2)
+        out = fused_recurrent_kda_decode(
+            q=q, k=k, v=v, a=gate[i:i+1], b=beta[i:i+1],
+            A_log=decay, dt_bias=bias, initial_state_source=ssm,
+            initial_state_indices=slot, cu_seqlens=starts, lower_bound=-5.)
+        outputs.append(out)
+        history_conv.append(conv[1].clone())
+        history_ssm.append(ssm[1].clone())
+    return torch.cat(outputs, dim=1), torch.stack(history_conv), torch.stack(history_ssm)
+
+
+class ChainCommit(KDACommit):
+    """Write speculative checkpoints only after validating the whole block."""
+    def stage(self, layer, result):
+        if (not self.open or type(layer) is not int or not 0 <= layer < self.layers
+                or layer in self.done):
+            self.open = False
+            raise ValueError("Duplicate, cancelled or invalid layer")
+        self.open = False
+        out, conv, ssm = result
+        if out.shape != (1, self.width, 8, 128):
+            raise ValueError("Incorrect number of KDA outputs")
+        for dst, src in zip(self.saved, (conv, ssm)):
+            if (dst[layer].shape != src.shape or dst.dtype != src.dtype
+                    or dst.device != src.device):
+                raise ValueError("Incorrect KDA checkpoint layout")
+        for dst, src in zip(self.saved, (conv, ssm)):
+            dst[layer].copy_(src)
+        self.done.add(layer)
+        self.open = True
+        return out
+
+"""Single-request DFlash target verification for the isolated GLM KDA backend.
+
+All checkpoints are dense and per-layer. No live write is made until a
+matching commit arrives. Reject instead of reusing stale or ambiguous rows.
+"""
+import torch
+
+if "ChainCommit" not in globals():
+    from chain_kda import ChainCommit
+
+
+def _one_index(tensor):
+    if not (isinstance(tensor, torch.Tensor) and tensor.shape == (1,)
+            and tensor.dtype in (torch.int32, torch.int64)):
+        raise ValueError("Exactly one integer index is required")
+    return int(tensor.item())
+
+
+class VerifyBlock:
+    def __init__(self, backend, batch):
+        info = batch.spec_info
+        meta = backend.forward_metadata
+        if not (type(info).__name__ == "DFlashVerifyInput" and info.topk == 1 and info.custom_mask is None
+                and batch.forward_mode.is_target_verify() and batch.batch_size == 1
+                and batch.input_ids.numel() == info.draft_token_num == 8
+                and getattr(info, "ragged_verify_layout", None) is None
+                and getattr(info, "retrieve_next_token", None) is None
+                and getattr(info, "retrieve_next_sibling", None) is None
+                and backend.topk in (None, 0, 1) and not backend.enable_unified_memory
+                and not meta.has_mamba_track_mask and meta.mamba_track_indices is None
+                and getattr(backend, "accept_lens_pool", None) is None
+                and meta.query_start_loc.cpu().tolist() == [0, 8]):
+            raise ValueError("Need one unpadded, untracked, linear 8-token DFlash block")
+        pool = backend.req_to_token_pool
+        state = pool.get_speculative_mamba2_params_all_layers()
+        if not (len(state.conv) == len(state.intermediate_conv_window) == 1
+                and state.temporal.size(0) == 34 and state.temporal.shape[2:] == (8, 128, 128)
+                and state.conv[0].shape[2:] == (3, 3072) and state.intermediate_ssm is not None
+                and state.temporal.dtype == torch.float32 and state.conv[0].dtype == torch.bfloat16
+                and getattr(state, "replayssm_d", None) is None):
+            raise ValueError("Need the GLM TP8 physical KDA pool and dense intermediate states")
+        self.backend = backend
+        self.pool = pool
+        self.meta = meta
+        self.state = state
+        self.request = _one_index(batch.req_pool_indices)
+        self.slot = _one_index(meta.mamba_cache_indices)
+        if self.request < 0 or self.slot <= 0:
+            raise ValueError("Padding or missing state row")
+        self._check_mapping(batch.req_pool_indices)
+        self.transaction = ChainCommit(
+            (state.conv[0], state.temporal),
+            (state.intermediate_conv_window[0], state.intermediate_ssm), self.slot, 8)
+
+    def _check_mapping(self, requests):
+        if not (self.backend.forward_metadata is self.meta
+                and self.backend.req_to_token_pool is self.pool
+                and self.pool.get_speculative_mamba2_params_all_layers() is self.state
+                and _one_index(requests) == self.request
+                and _one_index(self.meta.mamba_cache_indices) == self.slot
+                and _one_index(self.pool.get_mamba_indices(requests)) == self.slot):
+            raise ValueError("Changed verification request or physical state mapping")
+
+    def stage_layer(self, layer_id, compute):
+        tx = self.transaction
+        try:
+            row = self.pool.mamba2_layer_index(layer_id)
+            if not (tx.open and self.backend.forward_metadata is self.meta and type(row) is int
+                    and 0 <= row < 34 and row not in tx.done):
+                raise ValueError("Stale, repeated, or invalid KDA layer")
+            # chain_kda copies both tensors to scratch before any update.
+            result = compute(tx.live[0][row], tx.live[1][row])
+            out = result[0]
+            if out.device != tx.live[0].device or out.dtype != torch.bfloat16:
+                raise ValueError("Unexpected KDA output type or device")
+            return tx.stage(row, result)
+        except BaseException:
+            tx.cancel()
+            raise
+
+    def commit(self, last_correct_step_indices, req_pool_indices, mamba_track_indices=None,
+               mamba_steps_to_track=None):
+        try:
+            if mamba_track_indices is not None or mamba_steps_to_track is not None:
+                raise ValueError("Tracked speculative commits are not enabled")
+            self._check_mapping(req_pool_indices)
+            self.transaction.commit(_one_index(last_correct_step_indices))
+        finally:
+            self.transaction.cancel()
+
+"""Optional DFlash-only target verification in a private Kunlun KDA backend.
+
+One graph per worker, not per layer. All weights, projections and states
+are refreshed on every replay. Hardware state lives in the checked dense
+transaction, and never in an input buffer that the graph can overwrite.
+"""
+import threading as _verify_thread
+
+
+class _DraftChainGraph:
+    def __init__(self, args):
+        self.owner = (_verify_thread.get_ident(), args[0].device, torch.cuda.current_stream())
+        self.layout = tuple((a.shape, a.dtype, a.device) for a in args)
+        self.buf = tuple(a.contiguous().clone() for a in args)
+        stream = self.stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                chain_kda(*self.buf)
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream):
+            self.out = chain_kda(*self.buf)
+        self.checked = set()
+
+    def run(self, layer_id, args):
+        if (self.owner != (_verify_thread.get_ident(), args[0].device, torch.cuda.current_stream())
+                or self.layout != tuple((a.shape, a.dtype, a.device) for a in args)):
+            raise RuntimeError("KDA worker or projection layout changed")
+        for dst, src in zip(self.buf, args):
+            dst.copy_(src)
+        self.graph.replay()
+        if layer_id not in self.checked:
+            for actual, ref in zip(self.out, chain_kda(*args), strict=True):
+                if (actual.shape != ref.shape or actual.dtype != ref.dtype or
+                        not torch.equal(actual.cpu().contiguous().view(torch.uint8),
+                                        ref.cpu().contiguous().view(torch.uint8))):
+                    raise RuntimeError(f"KDA verification graph mismatch in layer {layer_id}")
+            self.checked.add(layer_id)
+            if len(self.checked) == 34:
+                print(f"NIGHT_DRAFT {args[0].device} layers=34 chain=8 bits OK", flush=True)
+        # Only the layer output escapes. ChainCommit copies both full histories
+        # into their dedicated storage before the next layer can run.
+        return self.out[0].clone(), self.out[1], self.out[2]
+
+
+def _draft_kda_verify(backend, layer, batch, mixed, a, b):
+    if not (backend.raw_extend_beta and not torch.is_grad_enabled()
+            and layer.lower_bound == -5.0 and layer.bias is None
+            and mixed.shape == (8, 3072) and mixed.is_cuda
+            and a.numel() == 8*1024 and b.numel() == 8*8
+            and mixed.dtype == a.dtype == b.dtype == torch.bfloat16):
+        raise ValueError("Unexpected GLM DFlash target layout")
+    block = getattr(backend, "_night_block", None)
+    if block is None:
+        block = backend._night_block = VerifyBlock(backend, batch)
+    if not hasattr(backend, "_night_chain_constants"):
+        backend._night_chain_constants = (
+            torch.tensor([1], device=mixed.device, dtype=torch.int32),
+            torch.tensor([0, 1], device=mixed.device, dtype=torch.int32),
         )
+
+    def compute(conv, ssm):
+        args = (mixed, a.reshape(8,1024), b.reshape(8,8), conv, ssm,
+                layer.conv_weights.to(mixed.dtype), layer.A_log, layer.dt_bias,
+                *backend._night_chain_constants)
+        graph = getattr(backend, "_night_chain_graph", None)
+        if graph is None:
+            graph = backend._night_chain_graph = _DraftChainGraph(args)
+        return graph.run(layer.layer_id, args)
+
+    return block.stage_layer(layer.layer_id, compute)

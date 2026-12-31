@@ -1,0 +1,34 @@
+// Eight non-padded 4x4 matrices for GLM target verification only.
+// The column and row reductions follow distinct orders on P800.
+#include <xpu/runtime.h>
+#include <xpu/kernel/xtdk.h>
+
+__global__ void eight_normalize(const float *input, float *output, int steps) {
+    const int i = core_id();
+    if (i >= 8) return;
+    __simd__ float z[16];
+    GM2LM(input + 16 * i, z, 16 * sizeof(float));
+    for (int step = 0; step < steps; ++step) {
+        if ((step & 1) == 0) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float d = ((z[j] + z[j+4]) + (z[j+8] + z[j+12])) + 1.e-6f;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) z[j+r*4] = z[j+r*4] / d;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; j += 4) {
+                float d = (((z[j] + z[j+1]) + z[j+2]) + z[j+3]) + 1.e-6f;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) z[j+c] = z[j+c] / d;
+            }
+        }
+    }
+    LM2GM(z, output + 16 * i, 16 * sizeof(float));
+}
+
+extern "C" void night_eight(const float *input, float *output, int steps, XPUStream stream) {
+    if (steps != 1 && steps != 39) return;
+    eight_normalize<<<1, 8, stream>>>(input, output, steps);
+}

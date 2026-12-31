@@ -307,13 +307,6 @@ def _causal_slots(metadata, topk):
     if table.size(1) > topk:
         raise ValueError("KPool context exceeds the full-attention budget")
     columns = torch.arange(table.size(1), device=table.device, dtype=torch.int32)
-    # The page table has one row per request, but prefill has one
-    # query per new token. Expand only short tables; decode already aligns.
-    rows = metadata.dsa_extend_seq_lens_list
-    if len(rows) != table.size(0) or sum(rows) != lengths.numel() or min(rows) < 1:
-        raise ValueError("KPool requires a nonempty, unpadded query span per request")
-    if 1 < table.size(0) < lengths.numel():
-        table = torch.cat([table[i:i+1].expand(n, -1) for i, n in enumerate(rows)])
     slots = torch.where(columns[None, :] < lengths[:, None], table, -1)
     return torch.nn.functional.pad(slots.int(), (0, topk - table.size(1)), value=-1)
 
@@ -667,14 +660,16 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         if not self._eager_kpool():
             return super()._init_kpool_metadata(metadata, forward_batch, **kwargs)
         mode = forward_batch.forward_mode
+        if mode.is_target_verify():
+            metadata = verify_kpool_pages(metadata, forward_batch)
         if not (
-            (mode.is_extend_without_speculative() or mode.is_decode())
+            (mode.is_extend_without_speculative() or mode.is_decode() or mode.is_target_verify())
             and envs.SGLANG_DSA_FUSE_TOPK.get()
             and self.hisparse_coordinator is None
-            and metadata.page_table_1.size(0) == forward_batch.batch_size
+            and metadata.page_table_1.size(0) == 1
             and self.dcp_size == 1
         ):
-            raise NotImplementedError("BF16 KPool requires one page table per request in eager TP")
+            raise NotImplementedError("BF16 KPool requires eager single-request TP")
         return metadata
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -1412,3 +1407,38 @@ class KunlunDSAMultiStepBackend(DeepseekSparseAttnMultiStepBackend):
                     seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
                 )
             )
+
+"""Validate an unpadded single DFlash chain and expose one KPool table.
+
+The eager DSA planner repeats the request's row per query and can reserve
+extra columns from the host sequence upper bound. Only the actual eight
+causal lengths and the current block's allocated slots describe visibility.
+"""
+from dataclasses import replace as _page_replace
+import torch
+
+
+def verify_kpool_pages(metadata, batch):
+    info = batch.spec_info
+    table = metadata.page_table_1
+    lengths = metadata.dsa_seqlens_expanded
+    if not (batch.forward_mode.is_target_verify() and batch.batch_size == 1
+            and type(info).__name__ == "DFlashVerifyInput" and info.topk == 1
+            and info.custom_mask is None and info.ragged_verify_layout is None
+            and info.draft_token_num == 8 and batch.input_ids.numel() == 8
+            and batch.out_cache_loc.shape == (8,) and batch.seq_lens.shape == (1,)
+            and table.ndim == 2 and table.size(0) == 8 and lengths.shape == (8,)
+            and table.device == lengths.device == batch.out_cache_loc.device
+            and all(t.dtype in (torch.int32, torch.int64) for t in
+                    (table, lengths, batch.out_cache_loc, batch.seq_lens))):
+        raise ValueError("Expected eight DFlash queries over one KPool request")
+    end = int(batch.seq_lens.item()) + 8
+    if not (8 <= end <= 32768 and end <= table.size(1) <= end + 8):
+        raise ValueError("Unexpected KPool upper bound")
+    visible = table[:1, :end]
+    expected = torch.arange(end-7, end+1, device=lengths.device, dtype=lengths.dtype)
+    if not (torch.equal(lengths, expected)
+            and torch.equal(table[:, :end], visible.expand(8, -1))
+            and torch.equal(visible[0, -8:].long(), batch.out_cache_loc.long())):
+        raise ValueError("Inconsistent verify lengths or physical KPool slots")
+    return _page_replace(metadata, page_table_1=visible)
