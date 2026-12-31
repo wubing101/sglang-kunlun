@@ -1,6 +1,6 @@
-# GLM-5.3-Flash-BF16 · V1 · g21
+# GLM-5.3-Flash-BF16 · V1 · g21 with batch support
 
-Ordinary single-request decoding with mHC, incremental KPool, per-layer graph reuse and KDA, MLA and MoE changes. Speculative decoding is off.
+Ordinary decoding with the g21 optimizations and per-request KPool indexing. The linked single-row graph path is guarded by batch size. This revision is distinct from the preceding single-request g21 commit. Speculative decoding is off.
 
 ## Source identity
 
@@ -30,11 +30,11 @@ Per-layer replay inside the plugin is separate from those engine backends.
 
 | Engine option | Value |
 | --- | ---: |
-| --chunked-prefill-size | 4096 |
-| --max-prefill-tokens | 4096 |
-| --max-total-tokens | 40960 |
-| --max-running-requests | 1 |
-| --max-mamba-cache-size | 8 |
+| --chunked-prefill-size | 2048 |
+| --max-prefill-tokens | 2048 |
+| --max-total-tokens | 20480 |
+| --max-running-requests | 16 |
+| --max-mamba-cache-size | 32 |
 | --mem-fraction-static | 0.88 |
 
 Use these overrides with the corresponding Kunlun runtime environment.

@@ -54,7 +54,9 @@ _decode = ContextVar("glm_mhc_decode", default=False)
 
 def _glm_model_forward(original_fn, self, input_ids, positions, forward_batch, *args, **kwargs):
     # A one-token chunk at the end of prefill is still an extend.
-    token = _decode.set(_GLM_MHC and forward_batch.forward_mode.is_decode())
+    # Linked mHC/MoE/KDA graph slots are valid for one decoding row only.
+    token = _decode.set(_GLM_MHC and forward_batch.forward_mode.is_decode()
+                        and forward_batch.batch_size == 1)
     try:
         global _night_segments
         if (_night_segments is None and not _decode.get()

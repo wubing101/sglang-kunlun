@@ -95,11 +95,60 @@ def _closed_keys(indexer, cache, table, decode):
     return pooled.index_select(0, last)
 
 
+def _batch_slots(indexer, x, q_lora, batch, meta, capacity):
+    """Incremental g21 pooling with independent spans, including mixed-length batches."""
+    sizes = meta.dsa_extend_seq_lens_list
+    totals = batch.seq_lens_cpu.tolist()
+    if not (len(sizes) == len(totals) == meta.page_table_1.size(0)
+            and sum(sizes) == x.size(0) == meta.dsa_seqlens_expanded.numel()
+            and batch.out_cache_loc.numel() == x.size(0)):
+        raise ValueError("Inconsistent KPool batch metadata")
+    group, dim = indexer.index_kpool, indexer.head_dim
+    # Retain uncompressed index keys and gates by physical token slot. In
+    # particular, a group spanning prefill/decode is not closed prematurely.
+    key, _ = indexer.wk(x)
+    norm = indexer.k_norm
+    key = F.layer_norm(key.float(), (dim,), norm.weight, norm.bias, norm.variance_epsilon)
+    gate = F.linear(x, indexer.index_kpool_compress_gate)
+    if not hasattr(indexer, "_kunlun_index"):
+        indexer._kunlun_index = x.new_empty((capacity, 2, dim))
+    cache = indexer._kunlun_index
+    pair = torch.stack((key.to(x.dtype), gate), dim=1)
+    cache.index_copy_(0, batch.out_cache_loc.long(), pair)
+    if meta.full_kpool_slots is not None:
+        return meta.full_kpool_slots
+    q, _ = indexer.wq_b(q_lora)
+    q = q.view(-1, indexer.n_heads, dim)
+    weights = F.linear(x.float(), indexer.weights_proj.weight)
+    weights = weights * (indexer.n_heads * dim) ** -0.5
+    decode = batch.forward_mode.is_decode()
+    topk = indexer.index_topk
+    result, start = [], 0
+    for i, (count, total) in enumerate(zip(sizes, totals)):
+        if not 0 < count <= total <= meta.page_table_1.size(1):
+            raise ValueError("Invalid KPool page span")
+        part = slice(start, start + count)
+        lengths = meta.dsa_seqlens_expanded[part]
+        table = meta.page_table_1[i, :total].long()
+        if total <= topk:
+            cols = torch.arange(total, device=table.device)
+            visible = torch.where(cols[None, :] < lengths[:, None], table[None, :], -1)
+            active = F.pad(visible.int(), (0, topk + group - 1 - total), value=-1)
+        else:
+            pooled = _closed_keys(indexer, cache, table, decode and count == 1)
+            active = _rank_eager(q[part], weights[part], pooled, table, lengths, group, topk)
+        result.append(active)
+        start += count
+    return torch.cat(result)
+
+
 def index_slots(indexer, x, q_lora, batch, meta, capacity):
     """Pool four consecutive index keys using the learned gate and offset."""
     if not (indexer.skip_rope and indexer.index_kpool_compress and
             indexer.index_kpool_always_select_tail and x.dtype == torch.bfloat16):
         raise NotImplementedError("The eager KPool path requires compressed BF16 NoPE keys")
+    if meta.page_table_1.size(0) > 1:
+        return _batch_slots(indexer, x, q_lora, batch, meta, capacity)
     if meta.page_table_1.size(0) != 1 or batch.out_cache_loc.numel() != x.size(0):
         raise NotImplementedError("The eager KPool path requires one unpadded request")
     projected = _fixed_projection(indexer, x, q_lora, batch, meta, capacity)

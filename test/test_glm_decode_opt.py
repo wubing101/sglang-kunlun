@@ -20,10 +20,16 @@ class TestGlmDecode(unittest.TestCase):
             self.assertFalse(mhc._decode.get())
             return mhc._glm_hc_pre(real, layer, None, None, None, x, None, None)
 
-        batch = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: False))
+        mode = SimpleNamespace(is_decode=lambda: False, is_target_verify=lambda: False)
+        batch = SimpleNamespace(batch_size=1, forward_mode=mode)
         with patch.object(mhc, "_GLM_MHC", True):
             self.assertEqual(mhc._glm_model_forward(original, None, x, x, batch), "untouched")
             batch.forward_mode.is_decode = lambda: True
+            batch.batch_size = 2
+            self.assertFalse(mhc._glm_model_forward(
+                lambda *args: mhc._decode.get(), None, x, x, batch
+            ))
+            batch.batch_size = 1
             with self.assertRaises(ValueError):
                 mhc._glm_model_forward(Mock(side_effect=ValueError), None, x, x, batch)
             self.assertFalse(mhc._decode.get())
