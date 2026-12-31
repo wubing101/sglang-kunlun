@@ -307,6 +307,13 @@ def _causal_slots(metadata, topk):
     if table.size(1) > topk:
         raise ValueError("KPool context exceeds the full-attention budget")
     columns = torch.arange(table.size(1), device=table.device, dtype=torch.int32)
+    # The page table has one row per request, but prefill has one
+    # query per new token. Expand only short tables; decode already aligns.
+    rows = metadata.dsa_extend_seq_lens_list
+    if len(rows) != table.size(0) or sum(rows) != lengths.numel() or min(rows) < 1:
+        raise ValueError("KPool requires a nonempty, unpadded query span per request")
+    if 1 < table.size(0) < lengths.numel():
+        table = torch.cat([table[i:i+1].expand(n, -1) for i, n in enumerate(rows)])
     slots = torch.where(columns[None, :] < lengths[:, None], table, -1)
     return torch.nn.functional.pad(slots.int(), (0, topk - table.size(1)), value=-1)
 
@@ -664,10 +671,10 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             (mode.is_extend_without_speculative() or mode.is_decode())
             and envs.SGLANG_DSA_FUSE_TOPK.get()
             and self.hisparse_coordinator is None
-            and metadata.page_table_1.size(0) == 1
+            and metadata.page_table_1.size(0) == forward_batch.batch_size
             and self.dcp_size == 1
         ):
-            raise NotImplementedError("BF16 KPool requires eager single-request TP")
+            raise NotImplementedError("BF16 KPool requires one page table per request in eager TP")
         return metadata
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

@@ -61,9 +61,8 @@ def index_slots(indexer, x, q_lora, batch, meta, capacity):
     if not (indexer.skip_rope and indexer.index_kpool_compress and
             indexer.index_kpool_always_select_tail and x.dtype == torch.bfloat16):
         raise NotImplementedError("The eager KPool path requires compressed BF16 NoPE keys")
-    if meta.page_table_1.size(0) != 1 or batch.out_cache_loc.numel() != x.size(0):
-        raise NotImplementedError("The eager KPool path requires one unpadded request")
-    table = meta.page_table_1[0].long()
+    if batch.out_cache_loc.numel() != x.size(0) or meta.dsa_seqlens_expanded.numel() != x.size(0):
+        raise NotImplementedError("Eager BF16 KPool requires unpadded query rows")
     group, dim = indexer.index_kpool, indexer.head_dim
     # Retain uncompressed index keys and gates by physical token slot. In
     # particular, a group spanning prefill/decode is not closed prematurely.
@@ -78,6 +77,37 @@ def index_slots(indexer, x, q_lora, batch, meta, capacity):
     cache.index_copy_(0, batch.out_cache_loc.long(), pair)
     if meta.full_kpool_slots is not None:
         return meta.full_kpool_slots
+    # The projections and physical cache writes above are batched.
+    # Only rank keys from the same request, never the unused tail of a page table.
+    sizes = meta.dsa_extend_seq_lens_list
+    totals = batch.seq_lens_cpu.tolist()
+    if not (len(sizes) == len(totals) == meta.page_table_1.size(0)
+            and sum(sizes) == x.size(0)):
+        raise ValueError("Inconsistent KPool batch metadata")
+    topk = indexer.index_topk
+    pooled_rows = []
+    start = 0
+    for i, (count, total) in enumerate(zip(sizes, totals)):
+        if not 0 < count <= total <= meta.page_table_1.size(1):
+            raise ValueError("Invalid KPool page span")
+        part = slice(start, start + count)
+        table = meta.page_table_1[i, :total].long()
+        lengths = meta.dsa_seqlens_expanded[part]
+        if total <= topk:
+            # A short request sharing a batch with a pruned request. Match
+            # select_slots' output width and explicitly mask every future key.
+            cols = torch.arange(total, device=table.device)
+            visible = torch.where(cols[None, :] < lengths[:, None], table[None, :], -1)
+            active = F.pad(visible.int(), (0, topk + group - 1 - total), value=-1)
+        else:
+            active = _rank_request(indexer, cache, x[part], q_lora[part],
+                                   table, lengths, group, dim)
+        pooled_rows.append(active)
+        start += count
+    return pooled_rows[0] if len(pooled_rows) == 1 else torch.cat(pooled_rows)
+
+
+def _rank_request(indexer, cache, x, q_lora, table, lengths, group, dim):
     end = table.numel() // group * group
     entries = cache.index_select(0, table[:end]).view(-1, group, 2, dim)
     logits = entries[:, :, 1].float() + indexer.index_kpool_compress_ape
@@ -88,5 +118,5 @@ def index_slots(indexer, x, q_lora, batch, meta, capacity):
     q = q.view(-1, indexer.n_heads, dim)
     weights = F.linear(x.float(), indexer.weights_proj.weight)
     weights = weights * (indexer.n_heads * dim) ** -0.5
-    return select_slots(q, weights, pooled, table, meta.dsa_seqlens_expanded,
+    return select_slots(q, weights, pooled, table, lengths,
                         group, indexer.index_topk)

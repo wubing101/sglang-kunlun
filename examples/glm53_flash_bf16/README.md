@@ -1,6 +1,6 @@
-# GLM-5.3-Flash-BF16 · V0 · single request
+# GLM-5.3-Flash-BF16 · V0 · batch support
 
-Baseline with BF16 KPool, KDA, unquantized MoE and Mamba slot handling. Use one running request.
+Baseline with per-request page tables and KPool selection. The preceding V0 commit contains the original single-request implementation. The service limits here describe a configuration, not a guarantee of capacity.
 
 ## Source identity
 
@@ -33,8 +33,8 @@ Per-layer replay inside the plugin is separate from those engine backends.
 | --chunked-prefill-size | 2048 |
 | --max-prefill-tokens | 2048 |
 | --max-total-tokens | 40960 |
-| --max-running-requests | 1 |
-| --max-mamba-cache-size | 8 |
+| --max-running-requests | 16 |
+| --max-mamba-cache-size | 32 |
 | --mem-fraction-static | 0.88 |
 
 Use these overrides with the corresponding Kunlun runtime environment.
